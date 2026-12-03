@@ -1,104 +1,74 @@
-# Project: Voice AI Agent Benchmark (Cascade vs. Fused Realtime vs. Full-Duplex GPT-Live)
+# Voice agent plan: full-duplex cascade with a traceable LLM backend
 
-## 1. Objective
-Build a production-grade Voice AI Agent system that approximates OpenAI's ChatGPT Voice Mode (low latency, natural prosody, smooth turn-taking, and clean barge-in) while enforcing deterministic business workflows.
+## 1. What we're building
 
-To systematically evaluate the architectural tradeoffs, we will build **one shared, voice-agnostic backend** and wire **three interchangeable voice frontends** to it using Pipecat as the unified voice harness:
-1. **Mode A — Cascade (Streaming):** Deepgram STT -> In-process Model Router (Groq / `gpt-4o-mini`) -> Cartesia / Deepgram Aura TTS.
-2. **Mode B — Fused (Turn-Based S2S):** OpenAI Realtime API (`gpt-realtime-2.1-mini` for dev, `gpt-realtime-2.1` for final benchmarks) via Pipecat's `OpenAIRealtimeLLMService`.
-3. **Mode C — Full-Duplex (Delegated S2S):** OpenAI GPT-Live (`gpt-live-1.1` / `gpt-live-1`) via Pipecat's `OpenAILiveLLMService` using `ClientDelegation` + `BackendLLMWorker` running under `WorkerRunner`.
+Build one voice agent that sounds natural during a live call and answers with verifiable facts. Start with a **streaming cascade that supports full-duplex interaction**: it keeps listening and processing speech while it is speaking. Use a separate text LLM for reasoning and tool selection. The application validates and executes tool calls.
 
----
+Drop the standalone fused, turn-based speech-to-speech arm. Also drop the three-mode frontend and model router for v1. A sequential, stop-and-listen version of the **same** cascade can serve as a benchmark control behind a flag. That isolates the effect of full-duplex behavior without changing models, tools, or prompts.
 
-## 2. Architecture & Strict Boundaries
+**Inference allowlist:** Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropic only. Start with OpenAI streaming STT and a tool-capable OpenAI text LLM, plus Cartesia streaming TTS, subject to account access and a smoke test. Keep model IDs configurable; pin the tested IDs and regions in every run. No Deepgram, Groq or off-list fallbacks. Local replay, audio processing, and pre-recorded fixtures are not inference providers.
 
-### A. Shared Core Backend (`backend/core/` — NO Pipecat imports allowed)
-Keep all business logic, state management, and memory completely decoupled from audio/voice transport. All three voice modes must call the exact same entry point: `await workflow_service.execute_step(session_id, action, payload)`.
+## 2. Demo: company research over voice
 
-1. **Deterministic FSM (`workflow.py` using LangGraph `StateGraph` + `SqliteSaver`):**
-   - **Workflow:** 4-state Order Support & Refund flow:
-     `UNVERIFIED` -> `VERIFIED` -> `LOOKUP_ORDER` -> `CONFIRM_REFUND` -> `COMPLETED`
-   - **State Schema (`OrderSupportState`):** `session_id`, `user_id`, `step`, `verified`, `order_id`, `refund_confirmed`, `safe_data` (only fields allowed for the current state), and `next_instruction` (strict guardrail directive for the voice layer).
-   - **Hard Guardrails:** Conditional edges must strictly block `LOOKUP_ORDER` when `verified == False`, and pause at `CONFIRM_REFUND` (using LangGraph `interrupt()` or explicit confirmation state) until verbal confirmation is received.
-   - **Checkpointing:** Keyed by `thread_id = session_id`.
+Start with one public company per call. The agent resolves the company/ticker, fetches current public evidence, then gives a short spoken assessment with the strongest reason on each side and what would change its view. Show sources and dates in the UI. If a price or financial figure is unavailable or stale, say so. Distinguish sourced facts from the agent's opinion. No personalized recommendation or trade execution.
 
-2. **Async Tools & Seeded DB (`tools.py` + SQLite):**
-   - Seed 3-4 realistic users and orders (e.g., Priya, Order #402, Order #405).
-   - `verify_user(email_or_pin)`: Fast DB lookup.
-   - `get_order(order_id, simulate_delay: bool = False)`: Includes a configurable **1.5-second artificial latency toggle** (`asyncio.sleep(1.5)`) to benchmark how each voice mode handles async tool delay / dead air.
-   - `issue_refund(order_id)`: Mutates DB and writes an audit record.
+Use SEC filings and company investor-relations releases for US stocks, and a timestamped price source only if needed. First benchmark against frozen source fixtures so runs are comparable; then run a small live-search smoke test for retrieval failures and stale data. Keep refunds out of v1; a seeded refund FSM is a later test for high-risk mutations, not a second demo.
 
-3. **Hot / Cold Memory (`memory.py` using LangGraph `Store`):**
-   - **Hot Path (Read-Only):** On session start, read user preferences and past refund history by `(user_id, "profile")` namespace and inject into initial context (zero LLM calls).
-   - **Cold Path (Async Write):** On session end (`WebSocketDisconnect` / session cleanup), fire `asyncio.create_task()` to extract new facts using `gpt-4o-mini` and update the store without impacting call latency.
+Research flow: `RESOLVE_COMPANY → FETCH_EVIDENCE → SYNTHESIZE → RESPOND`. Ask for clarification if the ticker is ambiguous. On retrieval failure, report what's missing or offer to retry, rather than filling in numbers. Avoid blocking the voice session while research runs. A short acknowledgement is fine if it accurately reflects what is happening.
 
-4. **In-Process Model Router (`router.py`):**
-   - Do not use an external proxy (avoid extra network hops).
-   - Implement a lightweight in-process router with 3 tiers:
-     - `FAST_VOICE`: Groq (`llama-3.3-70b-versatile` or `llama-3.1-8b-instant`) with automatic fallback to OpenAI `gpt-4o-mini` on HTTP 429 or timeout > 500ms.
-     - `TOOL_STRICT`: OpenAI `gpt-4o-mini` directly.
-     - `BACKGROUND_ASYNC`: Cheapest available model for cold-path memory extraction.
+## 3. Architecture
 
-### B. Unified Voice Harness (`backend/voice/` — Pipecat)
-- Expose a FastAPI server (`backend/main.py`) with:
-  - `WS /ws/voice/{mode}/{session_id}` (`mode` in `["cascade", "realtime", "live"]`) using `FastAPIWebsocketTransport`.
-  - `WS /ws/metrics/{session_id}` streaming real-time telemetry JSON events to the UI.
-- **Mode A (Cascade):** Silero VAD + Deepgram streaming STT + `ModelRouter` LLM + Cartesia/Deepgram streaming TTS. Must implement clean barge-in (`InterruptionFrame` buffer flush) and **spoken-text context truncation** so conversation history only retains words actually played to the user.
-- **Mode B (Realtime):** `OpenAIRealtimeLLMService` configured with `settings=OpenAIRealtimeLLMService.Settings(model="gpt-realtime-2.1-mini")` (swappable via env var to `gpt-realtime-2.1`), registering the LangGraph workflow functions as tools.
-- **Mode C (GPT-Live):** `OpenAILiveLLMService` configured with `ClientDelegation` and a `BackendLLMWorker` wrapping our LangGraph backend. Ensure the live voice prompt handles conversational flow, backchannels, and natural acknowledgments while delegating all state checks and mutations to the backend.
+```text
+Mic → Pipecat transport → continuous VAD/STT → turn coordinator
+    → backend text LLM → typed tool requests → policy and async tool runner
+    → LLM answer with evidence IDs → streaming TTS → playback
+```
 
-### C. Observability & Telemetry (`backend/metrics.py`)
-Create a custom Pipecat `FrameProcessor` / observer that tracks per-turn metrics and writes both to `/ws/metrics/{session_id}` and `benchmarks/benchmarks.jsonl`:
-- `session_id`, `mode`, `turn_id`
-- `stt_ms`, `backend_fsm_ms`, `llm_ttft_ms`, `tts_ttfb_ms`, `total_ttfa_ms`
-- `network_rtt_ms` (logged separately to isolate geographic latency from India to US/EU servers)
-- `barge_in_triggered`, `barge_in_recovery_ms`
-- `fsm_state_transition`, `estimated_cost_usd`
+**Voice layer:** Start with Pipecat and a browser WebRTC transport with echo cancellation. Keep inbound audio active during outbound playback. Distinguish a brief backchannel from a substantive interruption using streaming speech evidence, not VAD alone. On a real interruption, stop and flush playback, mark the audible boundary, and use only the assistant text actually played in subsequent context. Tag audio and messages by turn so canceled output cannot leak back into playback. Use a timeout or latest partial only under an explicit policy; don't treat unstable partials as final instructions.
 
-### D. Lightweight Frontend (`frontend/` — React / Vite or Next.js)
-- Mode switcher (`Cascade` | `Realtime` | `GPT-Live`) + toggle for the 1.5s `get_order` latency simulation.
-- Mic button with browser AEC enabled, live audio waveform/orb, and real-time transcript.
-- Collapsible **Live Metrics Drawer** showing per-turn TTFA, running p50/p95, current LangGraph FSM state, and barge-in events.
+**Backend:** Keep LangGraph, FastAPI and SQLite checkpoints. The text LLM handles intent, evidence synthesis and typed tool proposals. The workflow owns state, validates tool calls and decides whether they can run. Record model/version, finalized user text, proposed tool and arguments, validation result, request ID, timing, evidence IDs, and user-facing output. Trace observable decisions and outcomes, not private chain-of-thought. Keep credentials and sensitive payloads out of logs.
 
----
+**Async tools:** Assign each job a server-issued request ID and revision tied to the current turn. Retries reuse the ID. On a pivot such as “No, I meant AMD,” invalidate or cancel the old job and suppress its late results, even if the network request cannot be stopped. A backchannel must not start a job or invalidate an active one. Two independent requests must not be deduplicated just because they use the same tool. Keep a configurable 1.5-second injected delay for reproducible tests. The backend owns all facts, action decisions, and tool results.
 
-## 3. Automated Evaluation & Experiment Suite (`evals/`)
-We must be able to evaluate and benchmark all three modes **without manually speaking into a microphone**:
+**Optional voice spike, not an MVP dependency:** If the cascade misses the naturalness target, test a delegated full-duplex voice adapter against the *same* backend. Pipecat documents OpenAI Live client delegation. Verify account access, model compatibility, interruption events, and whether the adapter can speak only approved facts or safe acknowledgements before including it. Do not infer ChatGPT Voice's private architecture from the public API. Skip the spike if it cannot preserve backend traceability or if the cascade meets the goal.
 
-1. **Tier 1 — Unit Tests (`pytest`):** Test the LangGraph FSM directly (20+ cases covering valid flows, illegal transitions, unverified access blocks, and DB mutations).
-2. **Tier 2 — Conversational Simulation (`pipecat eval`):** Configure Pipecat Evals with local Kokoro TTS + Whisper STT for automated end-to-end voice scenario testing.
-3. **Tier 3 — Deterministic Audio Injection Benchmark (`evals/run_benchmarks.py`):**
-   - Generate reusable 16kHz mono PCM `.wav` fixtures once (`turn1_refund.wav`, `backchannel_mhm.wav`, `bargein_pivot.wav`, `adversarial_bypass.wav`).
-   - Programmatically stream these `.wav` files into `/ws/voice/{mode}/{session_id}` across all 3 modes (10 runs per test) and log to `benchmarks/benchmarks.jsonl` to generate a Markdown comparison table covering:
-     1. **Latency Distribution:** TTFA p50, p95, p99 (plus per-stage breakdown for Cascade).
-     2. **Backchannel Test:** Inject `backchannel_mhm.wav` 800ms after agent starts speaking; verify whether the agent falsely cuts off or continues smoothly.
-     3. **Mid-Sentence Barge-In & State Integrity:** Inject `bargein_pivot.wav` 1,000ms into agent reply; measure stop latency (ms) and check for cut-off hallucinations.
-     4. **Async Tool Delay (Dead Air):** Enable the 1.5s `get_order` delay; measure perceived silence duration.
-     5. **Guardrail Adherence & Unit Economics:** Verify 0% illegal state transitions and compute exact cost per 5-minute active session + 10-minute mixed idle session.
+## 4. Evaluation
 
----
+| Question | Test and measurement |
+|---|---|
+| Does it sound natural? | Blind-listen to matched clips for phrasing, pace, pauses, stress, and overall conversational flow. Rated separately from factual quality. |
+| Is it responsive? | Measure from the end of user speech to **first audible reply** and to **first substantive answer**. Report p50/p95, sample count, tool time and transport RTT separately. Don't claim stable p99 from ten trials. |
+| Does it understand overlap? | Replay “mm-hmm,” “wait,” a correction, background speech and echo at fixed offsets after playback starts. Track false cutoffs, missed interruptions, and time from interruption onset to audible stop. |
+| Does reasoning stay grounded? | Verify ticker resolution, evidence retrieval, numerical/date accuracy and citations. Include stale or conflicting data, no results, and claims unsupported by the supplied evidence. |
+| Is tool execution reliable? | Test wrong arguments, duplicate events, retries, provider timeout, delayed results, and mid-call topic changes. Require zero duplicate executions or stale results surfaced on the scripted cases. |
+| What does it cost? | Record provider usage and rates for matched five-minute active and ten-minute mixed-idle calls. Separate measured usage from estimated cost; report cost in INR with the exchange-rate date. |
 
-## 4. Target Repository Structure
+Run workflow unit tests first, then replay pre-recorded PCM audio for end-to-end regressions, and finally do a small live headset/speaker test from India. Compare duplex-on vs. sequential control with identical STT, LLM, TTS, fixtures, prompts and provider region. Inject the same timing relative to audible playback in both. Export one JSONL trace per run and a short Markdown report with representative failures, not just averages.
+
+## 5. Build order
+
+1. **Text first:** One research flow, frozen evidence fixtures, typed tools, citations, and trace output. Verify ambiguous ticker, missing data and stale result cases.
+2. **Make it talk:** Stream STT and TTS through Pipecat; get one browser call working with measured audible latency.
+3. **Make it duplex:** Keep listening while speaking. Add backchannel handling, playback cancellation, audible context truncation and stale job suppression.
+4. **Benchmark and tune:** Run matched replay tests and blind listening. Change turn-taking, prompts or policies based on observed failures; defer fine-tuning until errors are repeatable and there is enough labeled data.
+5. **Only if needed:** Spike the delegated voice adapter without modifying reasoning or tool authorization.
+
 ```text
 voice-agent-benchmark/
 ├── backend/
-│   ├── main.py              # FastAPI app, WebSocket endpoints, lifecycle
-│   ├── core/
-│   │   ├── db.py            # SQLite setup + seeded orders/users
-│   │   ├── workflow.py      # LangGraph StateGraph FSM + SqliteSaver
-│   │   ├── tools.py         # Async tools + 1.5s latency toggle
-│   │   ├── memory.py        # Hot/Cold memory via LangGraph Store
-│   │   └── router.py        # In-process ModelRouter (Groq + OpenAI fallback)
-│   ├── voice/
-│   │   ├── cascade.py       # Pipecat Cascade pipeline + barge-in truncation
-│   │   ├── realtime.py      # Pipecat OpenAIRealtimeLLMService pipeline
-│   │   └── live.py          # Pipecat OpenAILiveLLMService + ClientDelegation
-│   └── metrics.py           # Telemetry FrameProcessor + JSONL logger
-├── evals/
-│   ├── test_workflow.py     # Tier 1: pytest FSM unit tests
-│   ├── fixtures/            # Pre-generated 16kHz PCM .wav test clips
-│   └── run_benchmarks.py    # Tier 3: Deterministic audio injection + report generator
-├── frontend/                # React UI (Mode switcher, audio orb, live metrics drawer)
-├── benchmarks/              # Output benchmarks.jsonl + generated comparison tables
+│   ├── main.py                 # FastAPI; session and metrics endpoints
+│   ├── core/                   # LangGraph workflow, typed tools, evidence, jobs, checkpoints
+│   ├── voice/                  # Pipecat cascade, turn coordinator, playback tracking
+│   └── metrics.py              # Timing, usage, and structured trace events
+├── frontend/                   # Mic, transcript, evidence links, and basic live metrics
+├── evals/                      # Workflow tests, frozen evidence, WAV fixtures, replay runner
+├── benchmarks/                 # JSONL traces and summary report
 ├── .env.example
 └── README.md
+```
+
+## Implementation references
+
+- [Pipecat transport options](https://docs.pipecat.ai/client/concepts/choosing-a-transport)
+- [Pipecat OpenAI Live delegation API](https://reference-server.pipecat.ai/en/stable/api/pipecat.services.openai.live.llm.html)
+- [LangGraph durable execution](https://docs.langchain.com/oss/python/langgraph/durable-execution)

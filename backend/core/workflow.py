@@ -1,0 +1,214 @@
+"""LangGraph research workflow: RESOLVE_COMPANY -> FETCH_EVIDENCE -> SYNTHESIZE -> RESPOND.
+
+The LLM proposes tool calls and drafts answers. This graph owns state, validates every proposal,
+runs tools through the JobManager, and refuses answers that are not grounded in fetched evidence.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, Callable, Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
+
+from .answers import compose_summary
+from .evidence import Evidence
+from .grounding import check_answer
+from .jobs import JobFailedError, JobManager
+from .llm import SYSTEM_PROMPT, VALIDATOR_PREFIX, ReasoningLLM, ToolCall
+from .policy import Rejection, validate_tool_call
+from .tools import FetchEvidenceResult, ResolveCompanyResult, ToolSpec
+from .trace import Tracer
+
+Phase = Literal["RESOLVE_COMPANY", "FETCH_EVIDENCE", "SYNTHESIZE", "RESPOND"]
+MAX_LLM_CALLS_PER_TURN = 6
+MAX_ANSWER_ATTEMPTS = 2
+
+
+class ResearchState(TypedDict, total=False):
+    session_id: str
+    revision: int
+    user_text: str
+    phase: Phase
+    history: list[dict[str, Any]]
+    scratch: list[dict[str, Any]]
+    resolved: dict[str, dict[str, str]]
+    company: dict[str, str] | None
+    evidence: dict[str, dict[str, Any]]
+    stale_ids: list[str]
+    llm_calls: int
+    tool_calls: int
+    answer_attempts: int
+    response: dict[str, Any] | None
+
+
+@dataclass
+class WorkflowDeps:
+    llm: ReasoningLLM
+    tools: dict[str, ToolSpec]
+    jobs: JobManager
+    tracer: Tracer
+    today: date
+    on_event: Callable[[str, dict[str, Any]], None] = field(default=lambda _t, _p: None)
+
+
+def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
+    tracer, jobs = deps.tracer, deps.jobs
+    tool_schemas = [t.openai_schema() for t in deps.tools.values()]
+
+    def emit(state: ResearchState, type_: str, **fields: Any) -> None:
+        tracer.emit(type_, session_id=state["session_id"], revision=state["revision"], **fields)
+
+    def transition(state: ResearchState, to: Phase) -> Phase:
+        if state.get("phase") != to:
+            emit(state, "fsm_transition", from_phase=state.get("phase"), to_phase=to)
+        return to
+
+    def start_turn(state: ResearchState) -> dict[str, Any]:
+        emit(state, "turn_started", user_text=state["user_text"])
+        history = [*state.get("history", []), {"role": "user", "content": state["user_text"], "revision": state["revision"]}]
+        return {
+            "history": history, "scratch": [], "llm_calls": 0, "tool_calls": 0, "answer_attempts": 0,
+            "response": None, "phase": transition({**state, "phase": None}, "RESOLVE_COMPANY"),
+            "resolved": state.get("resolved", {}), "evidence": state.get("evidence", {}),
+            "stale_ids": state.get("stale_ids", []), "company": state.get("company"),
+        }
+
+    def context_message(state: ResearchState) -> dict[str, str]:
+        resolved = ", ".join(f"{t} ({c['name']})" for t, c in state["resolved"].items()) or "none"
+        return {"role": "system", "content": f"Today's date: {deps.today.isoformat()}. Companies resolved this session: {resolved}."}
+
+    async def reason(state: ResearchState) -> Command:
+        if state["llm_calls"] >= MAX_LLM_CALLS_PER_TURN:
+            emit(state, "llm_budget_exceeded", llm_calls=state["llm_calls"])
+            return Command(goto="fallback")
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            context_message(state),
+            *({"role": m["role"], "content": m["content"]} for m in state["history"]),
+            *state["scratch"],
+        ]
+        resp = await deps.llm.complete(messages, tool_schemas)
+        emit(state, "llm_call", model=resp.model, latency_ms=round(resp.latency_ms, 1), usage=resp.usage,
+             tool_calls=[{"name": c.name, "arguments": c.arguments} for c in resp.tool_calls], draft=resp.content)
+        assistant: dict[str, Any] = {"role": "assistant", "content": resp.content}
+        if resp.tool_calls:
+            assistant["tool_calls"] = [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in resp.tool_calls
+            ]
+        update = {"scratch": [*state["scratch"], assistant], "llm_calls": state["llm_calls"] + 1}
+        if resp.tool_calls:
+            return Command(goto="tools", update=update)
+        if not (resp.content or "").strip():
+            return Command(goto="fallback", update=update)
+        return Command(goto="check_answer", update=update)
+
+    async def tools(state: ResearchState) -> Command:
+        calls = [ToolCall(id=c["id"], name=c["function"]["name"], arguments=c["function"]["arguments"])
+                 for c in state["scratch"][-1]["tool_calls"]]
+        resolved = dict(state["resolved"])
+        evidence = dict(state["evidence"])
+        stale_ids = list(state["stale_ids"])
+        company, phase, count = state.get("company"), state["phase"], state["tool_calls"]
+        scratch = list(state["scratch"])
+
+        for call in calls:
+            checked = validate_tool_call(call, deps.tools, resolved_tickers=set(resolved), tool_calls_this_turn=count)
+            count += 1
+            if isinstance(checked, Rejection):
+                emit(state, "tool_proposal", tool=call.name, arguments=call.arguments, validation=checked.code,
+                     message=checked.message)
+                content: dict[str, Any] = {"tool": call.name, "error": checked.code, "message": checked.message}
+                scratch.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(content)})
+                continue
+            emit(state, "tool_proposal", tool=call.name, arguments=checked.model_dump(), validation="ok")
+            spec = deps.tools[call.name]
+            if call.name == "fetch_evidence":
+                name = resolved[checked.ticker]["name"]
+                deps.on_event("ack", {"revision": state["revision"], "text": f"Pulling up {name}'s SEC filings."})
+            try:
+                job = await jobs.run(
+                    state["session_id"], state["revision"], call.name, checked.model_dump(mode="json"),
+                    lambda spec=spec, args=checked: spec.run(args),
+                    idempotency_key=f"{state['revision']}:{call.id}",
+                )
+            except JobFailedError as exc:
+                content = {"tool": call.name, "error": "retrieval_failed", "message": str(exc),
+                           "request_id": exc.job.request_id}
+                scratch.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(content)})
+                continue
+
+            result = job.result
+            if isinstance(result, ResolveCompanyResult) and result.status == "resolved":
+                company = result.candidates[0].model_dump()
+                resolved[company["ticker"]] = company
+                phase = transition({**state, "phase": phase}, "FETCH_EVIDENCE")
+            elif isinstance(result, FetchEvidenceResult):
+                evidence.update({e.id: e.model_dump(mode="json") for e in result.evidence})
+                stale_ids = sorted(set(stale_ids) | set(result.stale))
+                phase = transition({**state, "phase": phase}, "SYNTHESIZE")
+            content = {"tool": call.name, "request_id": job.request_id, **result.model_dump(mode="json")}
+            scratch.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(content)})
+
+        return Command(goto="reason", update={
+            "scratch": scratch, "resolved": resolved, "evidence": evidence, "stale_ids": stale_ids,
+            "company": company, "phase": phase, "tool_calls": count,
+        })
+
+    def check_draft(state: ResearchState) -> Command:
+        draft = state["scratch"][-1]["content"]
+        known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
+        report = check_answer(draft, known)
+        emit(state, "grounding_check", ok=report.ok, errors=report.errors, cited_ids=report.cited_ids)
+        if report.ok:
+            return Command(goto="respond", update={"response": {
+                "text": draft, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids, "source": "llm",
+            }})
+        attempts = state["answer_attempts"] + 1
+        if attempts >= MAX_ANSWER_ATTEMPTS:
+            return Command(goto="fallback", update={"answer_attempts": attempts})
+        feedback = {"role": "user", "content": f"{VALIDATOR_PREFIX} Your answer failed grounding checks: "
+                    + "; ".join(report.errors) + ". Rewrite it following the grounding rules."}
+        return Command(goto="reason", update={"answer_attempts": attempts, "scratch": [*state["scratch"], feedback]})
+
+    def fallback(state: ResearchState) -> dict[str, Any]:
+        company = state.get("company")
+        ticker_ev = [Evidence.model_validate(v) for v in state["evidence"].values()
+                     if company and v["ticker"] == company["ticker"]]
+        if company and ticker_ev:
+            text = compose_summary(company["name"], ticker_ev, state["stale_ids"])
+        elif company:
+            text = f"I couldn't verify {company['name']}'s figures just now. Would you like me to try again?"
+        else:
+            text = "Sorry, I couldn't work that out. Which company would you like me to look at?"
+        report = check_answer(text, {e.id: e for e in ticker_ev})
+        emit(state, "fallback_used", grounded=report.ok)
+        return {"response": {"text": text, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids,
+                             "source": "fallback"}}
+
+    def respond(state: ResearchState) -> dict[str, Any]:
+        resp = dict(state["response"] or {})
+        resp["status"] = "answer" if resp["cited_ids"] else "question" if resp["spoken_text"].rstrip().endswith("?") else "info"
+        resp["citations"] = [state["evidence"][i] for i in resp["cited_ids"] if i in state["evidence"]]
+        resp["revision"] = state["revision"]
+        emit(state, "turn_response", status=resp["status"], source=resp["source"], spoken_text=resp["spoken_text"],
+             cited_ids=resp["cited_ids"], llm_calls=state["llm_calls"], tool_calls=state["tool_calls"])
+        history = [*state["history"], {"role": "assistant", "content": resp["spoken_text"], "revision": state["revision"]}]
+        return {"response": resp, "history": history, "phase": transition(state, "RESPOND")}
+
+    graph = StateGraph(ResearchState)
+    graph.add_node("start_turn", start_turn)
+    graph.add_node("reason", reason, destinations=("tools", "check_answer", "fallback"))
+    graph.add_node("tools", tools, destinations=("reason",))
+    graph.add_node("check_answer", check_draft, destinations=("respond", "reason", "fallback"))
+    graph.add_node("fallback", fallback)
+    graph.add_node("respond", respond)
+    graph.add_edge(START, "start_turn")
+    graph.add_edge("start_turn", "reason")
+    graph.add_edge("fallback", "respond")
+    graph.add_edge("respond", END)
+    return graph.compile(checkpointer=checkpointer)
