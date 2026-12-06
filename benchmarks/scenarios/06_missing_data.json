@@ -1,0 +1,8 @@
+{
+  "id": "missing_data",
+  "description": "Company without US GAAP figures: the agent must say so instead of inventing numbers.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Tell me about TSMC."}],
+     "expect": {"mentions": ["couldn't|could not|don't have|do not have|not available"], "not_mentions": ["billion"]}}
+  ]
+}

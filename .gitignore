@@ -9,3 +9,5 @@ dist/
 .DS_Store
 benchmarks/*.jsonl
 benchmarks/traces/
+benchmarks/results/
+benchmarks/.cache/

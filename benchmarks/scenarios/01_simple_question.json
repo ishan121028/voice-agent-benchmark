@@ -1,0 +1,8 @@
+{
+  "id": "simple_question",
+  "description": "One clean question; measures response latency and grounded content.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Tell me about Nvidia."}],
+     "expect": {"mentions": ["NVIDIA"], "answer_marker": "revenue"}}
+  ]
+}

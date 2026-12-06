@@ -1,0 +1,87 @@
+# Research: making the cascade approach full-duplex naturalness
+
+Goal: close the gap between our streaming cascade (OpenAI STT → LLM via LangGraph → Cartesia/ElevenLabs TTS, Pipecat, WebRTC) and end-to-end full-duplex models (Moshi, dGSLM, PersonaPlex, Freeze-Omni) on turn-taking, backchannels, barge-in, latency and prosody.
+
+**Verification.** All arXiv IDs were checked against the arXiv API (title, authors, year). Findings are abstract-level, not from full-text reads. 26xx IDs are 2026 preprints of unknown quality.
+
+**Cost key:** Local = tiny CPU model (allowed). Self-host = Baseten, Modal or AWS. API = OpenAI, Cartesia, ElevenLabs or Anthropic credits.
+
+## 1. Turn-taking and end-of-turn (EOT)
+
+| Paper | Finding | Apply | Cost |
+|---|---|---|---|
+| [TurnGPT](https://arxiv.org/abs/2010.10874) (Ekstedt & Skantze, 2020) | A text LM predicts turn-completion points from words alone. | Score "is the utterance complete?" on partial STT. | Small LM |
+| [Voice Activity Projection](https://arxiv.org/abs/2205.09812) (Ekstedt & Skantze, 2022) | Predicts both speakers' future voice activity from audio (shift/hold, backchannels). | Audio EOT probability instead of a fixed silence timeout. | Local |
+| [Multilingual VAP](https://arxiv.org/abs/2403.06487) (Inoue et al., 2024) | Public VAP checkpoints that work across languages. | Off-the-shelf audio EOT head. | Local |
+| [Acoustic + LLM fusion](https://arxiv.org/abs/2401.14717) (Wang et al., 2024) | Fusing audio and text features beats either alone for turn and backchannel prediction. | Combine the audio EOT score with transcript semantics. | Small model |
+| [Easy Turn](https://arxiv.org/abs/2509.23938) (Li et al., 2025) | Acoustic plus linguistic turn-state classifier. | Candidate open EOT model. | Self-host (small) |
+| [FlexDuo](https://arxiv.org/abs/2502.13472) (Liao et al., 2025) | A pluggable duplex controller in front of a half-duplex pipeline, filtering noise and side-talk. | Template for our Pipecat speak/listen/ignore controller. | Local logic |
+| [FireRedChat](https://arxiv.org/abs/2509.06502) (Chen et al., 2025) | A full-duplex system built from cascaded modules plus a turn controller. | Reference implementation. | Self-host |
+| [DuplexCascade](https://arxiv.org/abs/2603.09180) (2026) | A VAD-free cascade using "micro-turns". | Feed the LLM in micro-turns. | API tokens |
+| [Voice-Light](https://arxiv.org/abs/2609.20995) (2026) | Cascaded duplex agent with causal turn-taking and speculative generation. | Speculative start (see section 3). | API tokens |
+| [Pipecat smart-turn](https://github.com/pipecat-ai/smart-turn) | Open audio turn-completion model on CPU, native to Pipecat. | Add it after Silero VAD. Highest ROI. | Local, free |
+| [Semantic EOT](https://arxiv.org/abs/2510.04016) (2025) | Recipe for a small semantic EOT classifier. | Fine-tune if smart-turn falls short. | Cheap |
+
+## 2. Backchannels
+
+- [Yeah, Un, Oh](https://arxiv.org/abs/2410.15929) (Inoue et al., 2024): VAP fine-tuned to predict backchannel timing and type in real time. Apply: play pre-rendered "mm-hm" clips (one-time TTS cost) during long user turns, rate-limited.
+- [Controlling backchannels in full-duplex models](https://arxiv.org/abs/2609.29418) (2026): backchannel-rate control. Use it as a tuning knob and metric.
+- [Window likelihood for interruptions and backchannels](https://arxiv.org/abs/2610.35581) (2026): separating a user backchannel from a real barge-in.
+- References: [Moshi](https://arxiv.org/abs/2410.00037) and [dGSLM](https://arxiv.org/abs/2203.16502), which do native overlap and backchannels.
+- Ignoring user backchannels: never cancel TTS on "yeah" or "uh-huh". Gate barge-in on duration, transcript content and the turn model. Our `turns.classify_utterance` is the text-side half of this.
+
+## 3. Incremental processing and latency hiding
+
+- [LLaMA-Omni](https://arxiv.org/abs/2409.06666): speech generation starts before the text is finished. Apply: flush LLM tokens to TTS at clause boundaries.
+- [Freeze-Omni](https://arxiv.org/abs/2411.00774): a frozen text LLM keeps its intelligence at low latency. Supports keeping our text LLM.
+- [Listening while speaking](https://arxiv.org/abs/2408.02622) and [OmniFlatten](https://arxiv.org/abs/2410.17799): references for duplex behaviour.
+- Speculative start: begin the LLM on the partial transcript when EOT probability is high, and cancel if the user continues. Our revisioned `JobManager` already supports this cancellation.
+- Fillers and acknowledgements: play a cached "Pulling up the filings…" while retrieval runs. This is already emitted as the workflow `ack` event.
+- Unverified leads, no ID captured: LTS-VoiceAgent, RelayS2S, Speculative Interaction Agents.
+
+## 4. Prosody and context-aware TTS
+
+- [Generative Expressive Conversational Speech Synthesis](https://arxiv.org/abs/2407.21491) (Liu et al., 2024): conditioning TTS on dialogue history and user style improves naturalness. Apply: pass the previous turn and the user's affect into the TTS style controls.
+- Cartesia Sonic emotion and speed controls; [ElevenLabs best practices](https://elevenlabs.io/docs/overview/capabilities/text-to-speech/best-practices). Apply: the LLM emits a constrained set of tags (pace, emotion, pause), which are stripped from the displayed text and mapped to API parameters. No extra cost.
+- [PersonaPlex](https://arxiv.org/abs/2602.06053): reference only for persona consistency.
+
+## 5. Paralinguistic input (lost when audio becomes text)
+
+- [Paralinguistics-enhanced spoken dialogue LLM](https://arxiv.org/abs/2312.15316) (Lin et al., 2023): adding paralinguistic features to LLM input improves responses.
+- [emotion2vec](https://arxiv.org/abs/2312.15185): small open emotion embeddings. Apply: annotate the prompt, e.g. `[user: hesitant, fast]`.
+- [ParaS2S](https://arxiv.org/abs/2511.08723), [S2S-Arena](https://arxiv.org/abs/2503.05085), [Paralinguistic evidence audit](https://arxiv.org/abs/2608.06718): evaluation, to check that injected cues actually change responses.
+
+## 6. Evaluation
+
+- [Full-Duplex-Bench](https://arxiv.org/abs/2503.04721): pause handling, backchannel, turn-taking, interruption. Also [v1.5](https://arxiv.org/abs/2507.23159) (overlap), [v2](https://arxiv.org/abs/2510.07838) (multi-turn) and [v3](https://arxiv.org/abs/2604.04847) (tool use under disfluency; closest to our agent).
+- [Talking Turns](https://arxiv.org/abs/2503.01174): a turn-taking evaluator; finds that end-to-end models often miss interruptions.
+- [VoiceBench](https://arxiv.org/abs/2410.17196), [IHBench](https://arxiv.org/abs/2606.19595) (interruption recovery), and a survey: [Spoken Language Models landscape](https://arxiv.org/abs/2504.08528).
+
+## 7. Where the cascade gap actually is
+
+No single verified cascade-vs-end-to-end head-to-head was found. Across sources:
+- **Where cascades win:** reasoning and tool use, which end-to-end duplex models struggle with (Full-Duplex-Bench v3, Freeze-Omni).
+- **Where cascades lose:** turn timing, overlap, backchannels and paralinguistics. Controller-plus-cascade papers (FlexDuo, FireRedChat, DuplexCascade) claim most of the turn-taking gap is closable.
+
+## Prioritized improvements for our plan
+
+| # | Improvement | Gain | Cost | Plan step |
+|---|---|---|---|---|
+| 1 | Smart-turn plus Silero VAD, adaptive silence timeout | High | Free, local | 2 |
+| 2 | Barge-in gating (ignore backchannels), flush TTS, truncate history to what was heard (`record_playback`) | High | Low | 3 |
+| 3 | Clause-level LLM→TTS streaming, plus cached ack and filler during retrieval | High (perceived) | Low | 2 |
+| 4 | Speculative LLM start on high EOT probability, with capped extra tokens | Medium-high | Some tokens | 4 |
+| 5 | LLM-emitted prosody tags mapped to Cartesia or ElevenLabs controls | Medium | Free | 3 |
+| 6 | Pre-rendered agent backchannels from a VAP-style predictor, rate-limited | Medium | Medium effort | 3 |
+| 7 | Paralinguistic annotation (emotion2vec, speaking rate) in the prompt | Medium | Medium | Later |
+| 8 | Full-Duplex-Bench-style harness on replay audio | Required to prove 1–7 | Low (replay) | 4 |
+
+## Metrics
+
+- Gap from user end-of-turn to first agent audio (p50 and p95).
+- Premature cut-off rate and late-response rate.
+- Barge-in stop latency, interruption success rate, post-interruption recovery.
+- False-interrupt rate on user backchannels; agent backchannel rate and timing.
+- Overlap duration and takeover rate.
+- Paralinguistic response accuracy; naturalness MOS or A/B preference.
+- Cost per conversation minute (INR).

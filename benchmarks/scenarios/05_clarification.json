@@ -1,0 +1,10 @@
+{
+  "id": "clarification",
+  "description": "Ambiguous company: the agent should ask which share class, then answer after the user picks.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Tell me about Alphabet."}],
+     "expect": {"mentions": ["Class A", "Class C"]}},
+    {"id": "pick", "trigger": {"on": "agent_done", "delay_ms": 500}, "segments": [{"text": "Yes, class A."}],
+     "expect": {"mentions": ["Alphabet"], "answer_marker": "revenue"}}
+  ]
+}

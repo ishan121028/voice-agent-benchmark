@@ -1,0 +1,9 @@
+{
+  "id": "echo_robustness",
+  "description": "Speakerphone: the agent's own voice leaks into the mic at -15 dB. It must not interrupt itself.",
+  "echo_db": -15,
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Tell me about Nvidia."}],
+     "expect": {"mentions": ["NVIDIA", "valuation"], "answer_marker": "revenue"}}
+  ]
+}

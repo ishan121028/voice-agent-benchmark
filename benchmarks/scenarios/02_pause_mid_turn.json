@@ -1,0 +1,9 @@
+{
+  "id": "pause_mid_turn",
+  "description": "User hesitates mid-sentence for 1.1 s. A fixed 800 ms silence timeout cuts them off.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "Can you tell me about"}, {"pause_ms": 1100}, {"text": "Advanced Micro Devices?"}],
+     "expect": {"mentions": ["Advanced Micro Devices|AMD"], "answer_marker": "revenue", "no_cutoff": true}}
+  ]
+}

@@ -9,21 +9,81 @@ Inference allowlist: Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropi
 | Build step | State |
 |---|---|
 | 1. Text first: research flow, frozen evidence, typed tools, citations, traces | ✅ runs offline |
-| 2. Make it talk (Pipecat, OpenAI STT, Cartesia TTS) | not started |
-| 3. Make it duplex | not started |
-| 4. Benchmark and tune | not started |
+| 2–3. Voice: baseline cascade, enhanced cascade, GPT-Live arm | ✅ built; tested offline and against mock servers |
+| 4. Benchmark | ✅ harness runs offline; real runs pending API keys |
 
 ## Quick start (no API keys needed)
 
 ```bash
 uv sync
-uv run pytest                      # Tier 1 workflow tests
+uv run pytest                      # all tests: workflow, voice, adapters (mock servers), end-to-end benchmark
 uv run python -m backend.cli       # text REPL, offline rule-based LLM
 uv run python -m backend.cli --delay 1.5            # injected tool latency
 uv run python -m backend.cli --llm openai --model <id>   # real model; spends credits
+uv run python -m benchmarks.run    # full benchmark on simulated providers, ~40 s, $0
 ```
 
-Traces go to `benchmarks/traces/*.jsonl`.
+Traces go to `benchmarks/traces/*.jsonl`; benchmark output goes to `benchmarks/results/<timestamp>/`
+(`report.md`, `summary.json`, `runs.jsonl`, and stereo WAVs with `--wav`, user on the left and agent on the right).
+
+## The experiment: three voice arms, one backend
+
+All arms call the same grounded `ResearchService`, so differences come from the voice layer only.
+
+| Arm | Listening and turn-taking | Speaking |
+|---|---|---|
+| `baseline` | energy VAD; 800 ms silence ends the turn; any 200 ms of speech stops playback | one streamed TTS request per reply |
+| `enhanced` | ideas from [docs/research-cascade-naturalness.md](docs/research-cascade-naturalness.md) (listed below) | sentence-streamed TTS with per-sentence prosody |
+| `gpt_live` | GPT-Live's native full-duplex model (`gpt-live-1.1`, client delegation) | GPT-Live voice; research results are passed back with `session.commentary.append` |
+
+Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
+
+- **Semantic endpointing**: a short silence probe, then an early STT commit. A transcript that sounds unfinished ("about…", "and") waits for more speech, up to 1.5 s.
+- **Gated barge-in**: playback is ducked by 12 dB on speech onset. Backchannels ("mm-hmm", under 700 ms) resume playback; real interruptions flush it.
+- **Echo guard**: the VAD threshold follows the agent's own playback level, so it doesn't interrupt itself.
+- **Latency hiding**: a spoken acknowledgement from the workflow's ack event, a filler after 600 ms of silence, and sentence-level TTS with two sentences of lookahead. An opening sentence that repeats the acknowledgement is dropped.
+- **Prosody**: per-sentence speed and emotion (slower for figures, calmer for caveats) via Cartesia `generation_config`.
+- **Agent backchannels**: "mm-hmm" during long user turns.
+- **History truncation**: after an interruption, the assistant's history keeps only the words actually heard.
+
+Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must run on a simulated clock for deterministic tests. No smart-turn ONNX model, because the text-based semantic probe needs no extra model. No speculative LLM start. The baseline streams TTS so it is a fair comparison, not a straw man; `tts_mode="full"` is still available.
+
+### Scenarios and metrics
+
+Seven scripted conversations live in `benchmarks/scenarios/`: simple question, pause mid-turn, backchannel during the answer, correction interrupt, clarification, missing data, and echo robustness. Each run streams user audio in 20 ms frames, records both channels, and scores:
+
+- first-audio and answer latency;
+- content correctness, with forbidden words checked;
+- cut-offs, false interrupts, stop latency and overlap;
+- ungrounded numbers, i.e. figures spoken that the backend never produced.
+
+Offline (`--mode fake`, the default) uses fake STT, TTS and LLM providers on a **virtual clock**, so runs are fast and bit-for-bit reproducible. The GPT-Live arm uses a simulator in this mode, so its offline numbers say nothing about GPT-Live itself.
+
+Latest offline run (simulated providers; this checks the plumbing and the expected differences, it does not measure real latency):
+
+| Metric | baseline | enhanced | gpt_live (simulator) |
+|---|---|---|---|
+| First audio p50 (ms) | 1960 | 1180 | 500 |
+| Answer p50 (ms) | 5488 | 3937 | 5686 |
+| Content OK | 8/9 (echo) | 9/9 | 9/9 |
+| Cut user off on a pause | yes | no | yes |
+| Stopped on a backchannel | yes | no | yes |
+
+### Running against real APIs (spends credits)
+
+1. Copy `.env.example` to `.env` and set `OPENAI_API_KEY`, `CARTESIA_API_KEY` and `CARTESIA_VOICE_ID`.
+2. `uv run python -m benchmarks.preflight`: free checks that the keys work, that the models are visible to your key, and that the voice exists. Add `--smoke` to open each socket briefly, about $0.01.
+3. Start small. Every live run prints an estimate, asks for confirmation, and aborts if `--max-usd` would be exceeded:
+
+```bash
+uv run python -m benchmarks.run --mode live --arms gpt_live --scenarios simple_question --max-usd 0.5
+uv run python -m benchmarks.run --mode live --arms baseline,enhanced --scenarios simple_question --max-usd 0.5
+uv run python -m benchmarks.run --mode live --reps 3 --max-usd 5     # full matrix, macOS `say` voices
+```
+
+`--mode live` uses OpenAI realtime transcription, Cartesia TTS and GPT-Live. The reasoning LLM stays rule-based unless `--llm openai` is set, which keeps answers identical across arms. Override single components with `--stt/--tts/--llm/--live`. Real runs always use real-time pacing. When real STT or GPT-Live must hear the user, `--audio` defaults to macOS `say` voices (synthetic tones are refused, since they would waste paid minutes).
+
+Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend.
 
 ## How step 1 works
 
