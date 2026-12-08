@@ -10,7 +10,7 @@ Inference allowlist: Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropi
 |---|---|
 | 1. Text first: research flow, frozen evidence, typed tools, citations, traces | ✅ runs offline |
 | 2–3. Voice: baseline cascade, enhanced cascade, GPT-Live arm | ✅ built; tested offline and against mock servers |
-| 4. Benchmark | ✅ harness runs offline; real runs pending API keys |
+| 4. Benchmark | ✅ offline harness; one full live pass done (see [First live results](#first-live-results)); 3-rep run blocked on Cartesia credits |
 
 ## Quick start (no API keys needed)
 
@@ -83,7 +83,29 @@ uv run python -m benchmarks.run --mode live --reps 3 --max-usd 5     # full matr
 
 `--mode live` uses OpenAI realtime transcription, Cartesia TTS, GPT-Live and gpt-4.1-mini for the shared research service (`--llm rule` keeps the deterministic rule-based planner instead). Override single components with `--stt/--tts/--llm/--live`. Real runs always use real-time pacing. When real STT or GPT-Live must hear the user, `--audio` defaults to macOS `say` voices (synthetic tones are refused, since they would waste paid minutes).
 
-Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend.
+Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend. One pass of the two cascade arms over all 7 scenarios uses about 10k Cartesia characters (≈ credits), so the free tier covers only about one pass.
+
+If a provider runs out of credit or quota, the run stops instead of scoring every later run as a failure. `report.md` and `summary.json` are still written for the runs completed so far. To re-score saved runs after a metric change, with no API calls: `uv run python -m benchmarks.rescore results/NAME [--reps 0]`.
+
+### First live results
+
+One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of OpenAI spend. The 3-rep run stopped in rep 1 when the Cartesia credits ran out. The numbers come from a single repetition, so treat them as indicative.
+
+| Metric | baseline | enhanced | gpt_live |
+|---|---|---|---|
+| First audio p50 (ms) | 10980 | 1840 | 2120 |
+| Answer p50 (ms) | 14366 | 15533 | 18071 |
+| Content OK | 8/9 | 8/9 | 9/9 |
+| Cut user off during a pause | 1/1 | 0/1 | 0/1 |
+| Stopped for a "mm-hmm" (false interrupt) | 1/1 | 0/1 | 0/1 |
+| Stop latency p50 after a real interruption (ms) | 180 | 960 | 2040 |
+| Ungrounded numbers | 0 | 0 | 0 |
+
+- **First audio:** the enhanced cascade and GPT-Live both acknowledge within about 2 s. The baseline is silent for about 11 s while the research runs.
+- **Answer time:** the time to the grounded answer is 14–18 s for every arm. The shared research service dominates it, with 2–5 sequential gpt-4.1-mini calls.
+- **Turn-taking:** the enhanced cascade matched GPT-Live on pauses, backchannels and echo. The baseline cut the user off, stopped for "mm-hmm", and interrupted itself on its own echo.
+- **Transcription:** the cascade failures that remain are mishearings of short clips ("Is Apple a buy?" was heard as "Is Ava a boy?").
+
 
 ## How step 1 works
 

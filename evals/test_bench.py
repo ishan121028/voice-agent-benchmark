@@ -60,6 +60,9 @@ def test_content_checks_respect_alternatives_and_forbidden_words():
                   [(1200, 3000)], text_log=log)
     m = turn_metrics(rec, 0)
     assert not m["content_ok"] and m["forbidden"] == ["billion"] and "missing" not in m
+    curly = [{"t_ms": 1200, "end_ms": None, "text": "I don\u2019t have that data.", "kind": "live"}]
+    rec = _record([_turn("q", 0, 1000, mentions=["don't have"])], [(1200, 3000)], text_log=curly)
+    assert turn_metrics(rec, 0)["content_ok"]
 
 
 def test_false_interrupt_and_stop_latency():
@@ -136,6 +139,24 @@ async def test_budget_guard_stops_mid_run(tmp_path, monkeypatch):
                              providers=FAKE, speed=0, audio="synthetic", out_dir=tmp_path, max_usd=0.5, wav=False,
                              log=lambda *_: None)
     assert len((tmp_path / "runs.jsonl").read_text().splitlines()) == 1
+    assert "Stopped early" in (tmp_path / "report.md").read_text()
+
+
+async def test_out_of_credit_provider_stops_run_and_is_not_scored(tmp_path, monkeypatch):
+    real = runner.run_metrics
+
+    def broke(rec):
+        m = real(rec)
+        m["errors"] = ["tts: Insufficient credits: This request requires approximately 52 credits"]
+        return m
+
+    monkeypatch.setattr(runner, "run_metrics", broke)
+    with pytest.raises(runner.ProviderExhausted):
+        await runner.run_all(arms=["baseline"], scenarios=load_scenarios("missing_data"), reps=2, providers=FAKE,
+                             speed=0, audio="synthetic", out_dir=tmp_path, max_usd=1.0, wav=False,
+                             log=lambda *_: None)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["meta"]["completed_runs"] == 0 and "out of credit" in summary["meta"]["aborted"]
 
 
 # ---------------------------------------------------------------- end-to-end on simulated providers
@@ -161,6 +182,13 @@ def test_e2e_runs_cleanly_and_writes_outputs(e2e):
     report = (out / "report.md").read_text()
     assert "| First audio p50 (ms) |" in report and "Offline simulation" in report
     assert len(list((out / "wav").glob("*.wav"))) == 21
+
+
+def test_rescore_reproduces_saved_metrics(e2e):
+    from benchmarks.rescore import rescore
+
+    out, res, _, _ = e2e
+    assert rescore(out) == res["summary"]
 
 
 def test_e2e_enhanced_is_faster_than_baseline(e2e):

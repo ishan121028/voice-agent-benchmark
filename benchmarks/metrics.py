@@ -19,7 +19,8 @@ _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
+    text = text.lower().replace("\u2019", "'").replace("\u2018", "'")  # GPT-Live uses typographic apostrophes
+    return re.sub(r"\s+", " ", text).strip()
 
 
 Anchor = tuple[int, int, float, float]  # (char_start, char_end, t_start_ms, t_end_ms)

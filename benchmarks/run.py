@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 from dataclasses import asdict
@@ -31,8 +32,25 @@ from .user_audio import make_voice
 RESULTS_DIR = Path(__file__).parent / "results"
 
 
-class BudgetExceeded(RuntimeError):
+class RunAborted(RuntimeError):
+    """The run stopped early; summary.json/report.md still cover the runs completed so far."""
+
+
+class BudgetExceeded(RunAborted):
     pass
+
+
+class ProviderExhausted(RunAborted):
+    """A provider is out of credit/quota, so every further run would fail the same way."""
+
+
+_EXHAUSTED = re.compile(r"insufficient credits|insufficient_quota|exceeded your current quota", re.I)
+
+
+def _check_exhausted(errors: list[Any]) -> None:
+    for e in errors:
+        if _EXHAUSTED.search(str(e)):
+            raise ProviderExhausted(f"provider out of credit, stopping: {str(e)[:200]}")
 
 
 def resolve_providers(args: argparse.Namespace) -> Providers:
@@ -59,34 +77,49 @@ async def run_all(*, arms: list[str], scenarios: list[Scenario], reps: int, prov
     results: list[dict[str, Any]] = []
     spent, chars = 0.0, 0
     started = time.strftime("%Y-%m-%d %H:%M:%S")
-    with (out_dir / "runs.jsonl").open("w") as fh:
-        for rep in range(reps):
-            for scn in scenarios:
-                for arm in arms:
-                    if spent >= max_usd:
-                        raise BudgetExceeded(f"spent ${spent:.4f} >= --max-usd {max_usd}; stopping")
-                    clock, oracle = (VirtualClock() if speed == 0 else Clock(speed)), ScriptOracle()
-                    agent = build_agent(arm, providers=providers, clock=clock, oracle=oracle, snapshot=snapshot,
-                                        timings=timings, trace_path=str(out_dir / "traces" / f"{arm}_{scn.id}_{rep}.jsonl"))
-                    t0 = time.monotonic()
-                    rec = await run_scenario(scn, agent, clock=clock, oracle=oracle, voice=voice, rep=rep,
-                                             wav_path=(out_dir / "wav" / f"{arm}_{scn.id}_{rep}.wav") if wav else None)
-                    m = run_metrics(rec)
-                    m["cost"] = run_cost(rec.stats, providers, prices)
-                    spent += m["cost"]["openai_usd"]
-                    chars += m["cost"]["tts_chars"]
-                    results.append(m)
-                    fh.write(json.dumps({**m, "record": rec.to_json()}, default=_json_default) + "\n")
-                    fh.flush()
-                    log(f"[{rep}] {scn.id:<28} {arm:<9} {time.monotonic() - t0:5.1f}s  "
-                        f"${m['cost']['openai_usd']:.4f}  {_one_line(m)}")
-    summary = aggregate(results)
-    meta = {"started": started, "mode": "live" if uses_paid_api(providers) else "fake",
-            "providers": asdict(providers), "scenarios": [s.id for s in scenarios], "reps": reps, "audio": audio,
-            "speed": speed, "openai_usd": round(spent, 4), "openai_inr": round(spent * prices.usd_inr, 2),
-            "tts_chars": chars, "prices": asdict(prices)}
-    (out_dir / "summary.json").write_text(json.dumps({"meta": meta, "summary": summary}, indent=2, default=_json_default))
-    (out_dir / "report.md").write_text(report.render(summary, results, meta))
+    aborted: str | None = None
+    try:
+        with (out_dir / "runs.jsonl").open("w") as fh:
+            for rep in range(reps):
+                for scn in scenarios:
+                    for arm in arms:
+                        if spent >= max_usd:
+                            raise BudgetExceeded(f"spent ${spent:.4f} >= --max-usd {max_usd}; stopping")
+                        clock, oracle = (VirtualClock() if speed == 0 else Clock(speed)), ScriptOracle()
+                        agent = build_agent(arm, providers=providers, clock=clock, oracle=oracle, snapshot=snapshot,
+                                            timings=timings,
+                                            trace_path=str(out_dir / "traces" / f"{arm}_{scn.id}_{rep}.jsonl"))
+                        t0 = time.monotonic()
+                        try:
+                            rec = await run_scenario(
+                                scn, agent, clock=clock, oracle=oracle, voice=voice, rep=rep,
+                                wav_path=(out_dir / "wav" / f"{arm}_{scn.id}_{rep}.wav") if wav else None)
+                        except Exception as exc:
+                            _check_exhausted([exc])
+                            raise
+                        m = run_metrics(rec)
+                        m["cost"] = run_cost(rec.stats, providers, prices)
+                        spent += m["cost"]["openai_usd"]
+                        chars += m["cost"]["tts_chars"]
+                        _check_exhausted(m["errors"])  # don't let a credit failure pose as an arm failure
+                        results.append(m)
+                        fh.write(json.dumps({**m, "record": rec.to_json()}, default=_json_default) + "\n")
+                        fh.flush()
+                        log(f"[{rep}] {scn.id:<28} {arm:<9} {time.monotonic() - t0:5.1f}s  "
+                            f"${m['cost']['openai_usd']:.4f}  {_one_line(m)}")
+    except RunAborted as exc:
+        aborted = str(exc)
+        raise
+    finally:
+        summary = aggregate(results)
+        meta = {"started": started, "mode": "live" if uses_paid_api(providers) else "fake",
+                "providers": asdict(providers), "scenarios": [s.id for s in scenarios], "reps": reps,
+                "audio": audio, "speed": speed, "openai_usd": round(spent, 4),
+                "openai_inr": round(spent * prices.usd_inr, 2), "tts_chars": chars, "prices": asdict(prices),
+                "completed_runs": len(results), "aborted": aborted}
+        (out_dir / "summary.json").write_text(json.dumps({"meta": meta, "summary": summary}, indent=2,
+                                                         default=_json_default))
+        (out_dir / "report.md").write_text(report.render(summary, results, meta))
     return {"meta": meta, "summary": summary, "results": results}
 
 
@@ -168,8 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         res = asyncio.run(run_all(arms=arms, scenarios=scenarios, reps=args.reps, providers=providers, speed=speed,
                                   audio=audio, out_dir=out, max_usd=args.max_usd,
                                   wav=args.wav if args.wav is not None else paid, prices=prices))
-    except BudgetExceeded as exc:
-        print(str(exc), file=sys.stderr)
+    except RunAborted as exc:
+        print(f"{exc}\nPartial report ({out / 'report.md'}) covers the runs completed before stopping.",
+              file=sys.stderr)
         return 4
     print(f"\nSpent ${res['meta']['openai_usd']:.4f} OpenAI. Report: {out / 'report.md'}")
     for arm, s in res["summary"].items():

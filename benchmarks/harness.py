@@ -60,6 +60,18 @@ class RunRecord:
             d["user_active"] = _rle(self.user_active)
         return d
 
+    @classmethod
+    def from_json(cls, d: dict[str, Any]) -> "RunRecord":
+        d = dict(d, turns=[TurnRecord(**t) for t in d["turns"]])
+        for k in ("agent_active", "user_active"):
+            if isinstance(d[k], str):
+                d[k] = _unrle(d[k])
+        return cls(**d)
+
+
+def _unrle(s: str) -> list[bool]:
+    return [b for run in s.split(",") if run for b in [run[0] == "1"] * int(run[1:])]
+
 
 def _rle(bits: list[bool]) -> str:
     out, prev, n = [], None, 0

@@ -31,6 +31,8 @@ def render(summary: dict[str, dict[str, Any]], results: list[dict[str, Any]], me
               f"- Scenarios: {', '.join(meta.get('scenarios', []))} × {meta.get('reps')} reps; audio: {meta.get('audio')}",
               f"- Spend: ${meta.get('openai_usd', 0):.4f} OpenAI (≈ ₹{meta.get('openai_inr', 0):.2f}); "
               f"Cartesia chars: {meta.get('tts_chars', 0)}"]
+    if meta.get("aborted"):
+        lines.append(f"- **Stopped early** after {meta.get('completed_runs')} runs: {meta['aborted']}")
     if meta.get("mode") == "fake":
         lines.append("- **Offline simulation**: latencies come from fake providers; GPT-Live numbers describe the "
                      "simulator, not the real model. Use these to validate plumbing, not to draw conclusions.")
