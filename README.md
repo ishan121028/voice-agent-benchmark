@@ -10,7 +10,7 @@ Inference allowlist: Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropi
 |---|---|
 | 1. Text first: research flow, frozen evidence, typed tools, citations, traces | ✅ runs offline |
 | 2–3. Voice: baseline cascade, enhanced cascade, GPT-Live arm | ✅ built; tested offline and against mock servers |
-| 4. Benchmark | ✅ offline harness; one full live pass done (see [First live results](#first-live-results)); 3-rep run blocked on Cartesia credits |
+| 4. Benchmark | ✅ offline harness; one full live pass done (see [Live results](#live-results)); 3-rep run blocked on Cartesia credits |
 
 ## Quick start (no API keys needed)
 
@@ -96,24 +96,23 @@ Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/m
 
 If a provider runs out of credit or quota, the run stops instead of scoring every later run as a failure. `report.md` and `summary.json` are still written for the runs completed so far. To re-score saved runs after a metric change, with no API calls: `uv run python -m benchmarks.rescore results/NAME [--reps 0]`.
 
-### First live results
+### Live results
 
-One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of OpenAI spend. The 3-rep run stopped in rep 1 when the Cartesia credits ran out. The numbers come from a single repetition, so treat them as indicative. This pass predates the comparison and share-price scenarios and the extra tools, which also changed the system prompt, so rerun all arms before comparing with new results.
+Second full live pass on 2026-12-08: 9 scenarios × 3 arms × 1 rep, with OpenAI TTS for the cascades, the streaming answers, the relay prefix and preemptive generation, and $0.68 of OpenAI spend. It ran before the ParalinGPT tone tags and memory were added. One repetition, so treat the numbers as indicative.
 
 | Metric | baseline | enhanced | gpt_live |
 |---|---|---|---|
-| First audio p50 (ms) | 10980 | 1840 | 2120 |
-| Answer p50 (ms) | 14366 | 15533 | 18071 |
-| Content OK | 8/9 | 8/9 | 9/9 |
+| First audio p50 (ms) | 13020 | **1140** | 1920 |
+| Answer p50 (ms) | 15487 | 13274 | 13546 |
+| Content OK | 10/11 | 7/11 | 10/11 |
 | Cut user off during a pause | 1/1 | 0/1 | 0/1 |
-| Stopped for a "mm-hmm" (false interrupt) | 1/1 | 0/1 | 0/1 |
-| Stop latency p50 after a real interruption (ms) | 180 | 960 | 2040 |
-| Ungrounded numbers | 0 | 0 | 0 |
+| Stopped for a "mm-hmm" (false interrupt) | 1/1 | 0/1 | 1/1 |
+| Stop latency p50 after a real interruption (ms) | 180 | 880 | 2080 |
 
-- **First audio:** the enhanced cascade and GPT-Live both acknowledge within about 2 s. The baseline is silent for about 11 s while the research runs.
-- **Answer time:** the time to the grounded answer is 14–18 s for every arm. The shared research service dominates it, with 2–5 sequential gpt-4.1-mini calls.
-- **Turn-taking:** the enhanced cascade matched GPT-Live on pauses, backchannels and echo. The baseline cut the user off, stopped for "mm-hmm", and interrupted itself on its own echo.
-- **Transcription:** the cascade failures that remain are mishearings of short clips ("Is Apple a buy?" was heard as "Is Ava a boy?").
+- **First audio:** the enhanced cascade now speaks first, about 0.8 s before GPT-Live (it was 1840 ms in the first pass).
+- **Content:** the enhanced misses are speech recognition and the fast opener. "Class A" was heard as "Las Vegas". The opener said "Alphabet" before the agent asked which share class. After the AMD correction, the answer did not finish in time.
+- **Turn-taking:** the enhanced cascade was the only arm that neither cut the user off nor stopped for "mm-hmm".
+- The first pass (7 scenarios, Cartesia TTS, before streaming) had first audio of 10980 / 1840 / 2120 ms.
 
 ## The founder app (sign-in, memory, Cascade vs Live)
 
