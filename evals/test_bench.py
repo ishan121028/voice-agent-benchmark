@@ -253,3 +253,16 @@ def test_preflight_reports_missing_keys_and_inaccessible_models(monkeypatch):
     assert [(n.split("=")[0], ok) for n, ok, _ in remote] == [
         ("OPENAI_LLM_MODEL", True), ("OPENAI_STT_MODEL", True), ("GPT_LIVE_MODEL", False)]
     assert "model not found" in remote[2][2] and not any("cartesia" in u for u in seen)
+
+
+def test_load_env_strips_inline_comments_and_quotes(tmp_path, monkeypatch):
+    from benchmarks.env import load_env
+    f = tmp_path / ".env"
+    f.write_text('A=gpt-4.1-mini            # pin it\nB="Name a@b.com" # who\nC=x#y\nexport D=\'q # not comment\'\n')
+    for k in "ABCD":
+        monkeypatch.setenv(k, "")  # registers restore so load_env changes do not leak
+        monkeypatch.delenv(k)
+    load_env(f)
+    import os
+    assert (os.environ["A"], os.environ["B"], os.environ["C"], os.environ["D"]) == \
+        ("gpt-4.1-mini", "Name a@b.com", "x#y", "q # not comment")
