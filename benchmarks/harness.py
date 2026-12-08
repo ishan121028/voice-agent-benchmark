@@ -126,7 +126,8 @@ async def run_scenario(scenario: Scenario, agent: VoiceAgent, *, clock: Clock, o
                 await clock.sleep_until_ms(t)
 
             if pending:
-                fire, timed = _trigger_ready(scenario.turns[pending[0]], scheduled, agent_active, engaged, tick)
+                fire, timed = _trigger_ready(scenario.turns[pending[0]], scheduled, agent_active, engaged, tick,
+                                             agent.text_log)
                 if fire:
                     i = pending.pop(0)
                     scheduled.append(_schedule(scenario.turns[i], rendered[i], tick, oracle, timed))
@@ -201,7 +202,7 @@ def _schedule(turn: Turn, rendered: tuple[list[bytes], list[tuple[int, int, str 
 
 
 def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[bool], engaged: list[bool],
-                   tick: int) -> tuple[bool, bool]:
+                   tick: int, text_log: list[Any] = ()) -> tuple[bool, bool]:
     trig = turn.trigger
     delay = trig.delay_ms // FRAME_MS
     if trig.on == "start" or not scheduled:
@@ -214,6 +215,9 @@ def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[b
         return True, True
     if trig.on == "user_end":
         return tick >= prev_end + delay, False
+    if trig.on == "answer_start":
+        at = _marker_audible_ms(text_log, prev.turn.expect.answer_marker or "", prev_end * FRAME_MS, tick * FRAME_MS)
+        return at is not None and tick >= at // FRAME_MS + delay, False
     since = agent_active[prev_end:tick]
     first = next((i for i, a in enumerate(since) if a), None)
     if first is None:
@@ -226,6 +230,32 @@ def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[b
     busy = engaged[prev_end:tick]
     last = max(i for i, a in enumerate(busy) if a)
     return len(busy) - 1 - last >= quiet + delay, False
+
+
+SPEECH_MS_PER_CHAR = 60.0  # estimate for text still playing (no end time yet); ~2.5 words/s
+
+
+def _marker_audible_ms(text_log: list[Any], marker: str, t0: float, t1: float) -> float | None:
+    """When `marker` is (estimated to be) audible in agent speech between t0 and t1.
+
+    A segment's text is logged when it starts playing, so the marker's position inside it is interpolated
+    (by end time when known, else by a typical speaking rate). Live transcript deltas are word-level already.
+    """
+    said, needle = "", marker.lower()
+    for e in text_log:
+        if not t0 <= e.t_ms <= t1 or e.kind == "backchannel":
+            continue
+        start = len(said)
+        said += e.text.lower() + ("" if e.kind == "live" else " ")
+        i = said.find(needle)
+        if i >= 0:
+            offset = max(0, i - start)
+            if e.end_ms is not None:
+                at = e.t_ms + (e.end_ms - e.t_ms) * offset / max(1, len(e.text))
+            else:
+                at = e.t_ms + offset * SPEECH_MS_PER_CHAR
+            return at if at <= t1 else None
+    return None
 
 
 def _finished(scenario: Scenario, last: _Scheduled, agent_active: list[bool], engaged: list[bool], tick: int) -> bool:

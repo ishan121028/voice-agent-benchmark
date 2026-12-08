@@ -12,7 +12,8 @@ SCENARIO_DIR = Path(__file__).parent / "scenarios"
 
 
 class Trigger(BaseModel):
-    on: Literal["start", "user_end", "agent_speech_start", "agent_done"] = "user_end"
+    # answer_start: the previous turn's expect.answer_marker became audible (fillers/acks don't count)
+    on: Literal["start", "user_end", "agent_speech_start", "answer_start", "agent_done"] = "user_end"
     delay_ms: int = 0
     quiet_ms: int = 1500  # agent_done: how long the agent must have been quiet
     timeout_ms: int = 20000  # fire anyway if the condition never happens
@@ -56,6 +57,13 @@ class Scenario(BaseModel):
     timeout_ms: int = 120_000
     end_quiet_ms: int = 2500
     turns: list[Turn]
+
+    @model_validator(mode="after")
+    def _answer_start_needs_marker(self) -> "Scenario":
+        for prev, turn in zip(self.turns, self.turns[1:]):
+            if turn.trigger.on == "answer_start" and not prev.expect.answer_marker:
+                raise ValueError(f"{self.id}/{turn.id}: answer_start needs an answer_marker on turn {prev.id}")
+        return self
 
 
 def load_scenarios(names: str | list[str] = "all", directory: Path = SCENARIO_DIR) -> list[Scenario]:

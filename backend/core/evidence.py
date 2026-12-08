@@ -18,6 +18,11 @@ PeriodType = Literal["annual", "quarter", "instant"]
 MAX_AGE_DAYS: dict[str, int] = {"annual": 15 * 30, "quarter": 6 * 30, "instant": 6 * 30}
 
 
+
+def _share_class(text: str) -> str | None:
+    m = re.search(r"\bclass ([a-z])\b", text, re.I)
+    return m.group(1).lower() if m else None
+
 class Evidence(BaseModel):
     id: str
     ticker: str
@@ -75,5 +80,5 @@ class Snapshot(BaseModel):
         # Among share classes of one issuer, an exact ticker ("GOOGL") beats the shared alias ("Alphabet").
         if len({c.cik for c in hits}) == 1:
             exact = [c for c in hits if re.search(rf"(?<![A-Za-z0-9]){re.escape(c.ticker)}(?![A-Za-z0-9])", query, re.I)]
-            return exact or hits
+            return exact or [c for c in hits if _share_class(c.name) and _share_class(c.name) == _share_class(query)] or hits
         return hits

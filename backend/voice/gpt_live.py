@@ -291,7 +291,7 @@ class GPTLiveAgent:
         for chunk in commentary_chunks(spoken):
             await self.conn.send({"type": "session.commentary.append", "event_id": _event_id("commentary"),
                                   "delegation_id": delegation_id,
-                                  "content": f"Say this to the user, word for word: {chunk}"})
+                                  "content": chunk})  # spoken as-is; a wrapper instruction was read aloud live
 
 
 def _event_id(prefix: str) -> str:
@@ -333,7 +333,7 @@ class FakeLiveConnection:
         if kind == "session.input_audio.append":
             self._on_audio(base64.b64decode(event["audio"]))
         elif kind == "session.commentary.append":
-            self._say(str(event.get("content", "")).split(": ", 1)[-1], delay_ms=self.reply_latency_ms)
+            self._say(str(event.get("content", "")), delay_ms=self.reply_latency_ms)
         elif kind == "session.close":
             self._emit({"type": "session.closed", "reason": "client_closed", "usage": {"seconds": self._input_s}})
             self._q.put_nowait(None)

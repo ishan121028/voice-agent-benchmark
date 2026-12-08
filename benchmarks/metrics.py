@@ -95,6 +95,8 @@ def turn_metrics(rec: RunRecord, idx: int) -> dict[str, Any]:
             m["answer_ms"] = None if at is None else round(at - turn.end_ms, 1)
         missing = [x for x in ex["mentions"] if not _has(text, x)]
         forbidden = [x for x in ex["not_mentions"] if _has(text, x)]
+        if ex["answer_marker"] and m["answer_ms"] is None:
+            missing.append(ex["answer_marker"])  # e.g. re-asked a question instead of answering
         m["content_ok"] = not missing and not forbidden
         if missing:
             m["missing"] = missing

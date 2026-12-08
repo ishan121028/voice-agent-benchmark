@@ -281,3 +281,26 @@ def test_load_env_strips_inline_comments_and_quotes(tmp_path, monkeypatch):
     import os
     assert (os.environ["A"], os.environ["B"], os.environ["C"], os.environ["D"]) == \
         ("gpt-4.1-mini", "Name a@b.com", "x#y", "q # not comment")
+
+
+def test_answer_start_requires_marker_on_previous_turn():
+    base = {"id": "x", "description": "d", "turns": [
+        {"id": "q", "segments": [{"text": "Tell me about Nvidia"}], "expect": {}},
+        {"id": "bc", "segments": [{"text": "Mm-hmm."}], "trigger": {"on": "answer_start", "delay_ms": 500}}]}
+    with pytest.raises(ValueError, match="answer_marker"):
+        scenario_from_dict(base)
+    base["turns"][0]["expect"]["answer_marker"] = "revenue"
+    assert scenario_from_dict(base).turns[1].trigger.on == "answer_start"
+
+
+def test_marker_audible_time_is_interpolated_within_segment():
+    from backend.voice.playback import TextEvent
+    from benchmarks.harness import _marker_audible_ms
+
+    log = [TextEvent(1000, "Sure, one moment.", "filler", 2000),
+           TextEvent(3000, "Nvidia is big. Its revenue grew.", "answer", 5000)]
+    at = _marker_audible_ms(log, "revenue", 0, 10_000)
+    assert 3000 < at < 5000  # mid-segment, not the segment start
+    assert _marker_audible_ms(log, "revenue", 0, 3500) is None  # not yet spoken by t1
+    live = [TextEvent(100, "Its ", "live"), TextEvent(400, "rev", "live"), TextEvent(600, "enue ", "live")]
+    assert _marker_audible_ms(live, "revenue", 0, 10_000) == 600

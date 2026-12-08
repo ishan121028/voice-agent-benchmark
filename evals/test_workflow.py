@@ -333,3 +333,9 @@ async def test_trace_jsonl_records_decisions_and_redacts_secrets(tmp_path, make_
     assert {"llm_call", "tool_proposal", "job_succeeded", "grounding_check", "turn_response", "fsm_transition"} <= types
     phases = [e["to_phase"] for e in svc.tracer.of_type("fsm_transition")]
     assert phases == ["RESOLVE_COMPANY", "FETCH_EVIDENCE", "SYNTHESIZE", "RESPOND"]
+
+
+@pytest.mark.parametrize("query, ticker", [("Alphabet Inc. Class A", "GOOGL"), ("alphabet class c", "GOOG")])
+def test_share_class_narrows_ambiguous_company(snapshot, query, ticker):
+    assert [c.ticker for c in snapshot.search(query)] == [ticker]
+    assert {c.ticker for c in snapshot.search("Alphabet")} == {"GOOGL", "GOOG"}

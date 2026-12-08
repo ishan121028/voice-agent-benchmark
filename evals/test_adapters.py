@@ -269,7 +269,7 @@ async def test_gpt_live_delegation_roundtrip(make_service):
 
     assert srv.received[0]["session"]["model"] == "gpt-live-test"
     assert srv.headers[0]["authorization"] == "Bearer sk-live"
-    assert msg["delegation_id"] == "d1" and "NVIDIA" in msg["content"] and "word for word" in msg["content"]
+    assert msg["delegation_id"] == "d1" and "NVIDIA" in msg["content"] and msg["content"].startswith("Here's")
     task = next(e for e in agent.events if e.kind == "delegation_task")
     assert task.data["text"] == "How is Nvidia doing?"  # the late transcript delta was waited for
     assert frames[0] != frames[2]  # 50 ms of audio = two whole frames then silence
