@@ -209,16 +209,25 @@ class OpenAITTS:
 
             self._client = AsyncOpenAI(api_key=self._api_key or os.getenv("OPENAI_API_KEY"))
 
-    @staticmethod
-    def instructions(style: Style | None) -> str:
-        parts = ["Speak naturally, like a friendly research assistant on a phone call."]
+    # OpenAI's guidance for gpt-4o-mini-tts: describe a persona (voice, tone, emotion, pacing) rather than labels.
+    PERSONA = ("Voice: a friendly, composed financial research analyst talking to a client on the phone. "
+               "Tone: conversational, warm but understated; never excited, theatrical, salesy or sing-song. "
+               "Emotion: low intensity and steady. Each line of a reply is spoken separately, so keep the same "
+               "voice, pitch and energy from line to line. "
+               "Pacing: natural conversational pace, no dramatic pauses. "
+               "Pronunciation: say figures, percentages and dates clearly.")
+    _EMOTION_NOTES = {"calm": "Keep this line even and matter-of-fact."}  # "content"/"neutral": the persona already
+
+    @classmethod
+    def instructions(cls, style: Style | None) -> str:
+        parts = [cls.PERSONA]
         if style and style.speed is not None:
-            parts.append("Speak a little faster." if style.speed > 1.05 else
-                         "Speak a little slower." if style.speed < 0.95 else "")
+            parts.append("Pace: a touch quicker." if style.speed > 1.05 else
+                         "Pace: a touch slower." if style.speed < 0.95 else "")
         if style and style.emotion:
-            parts.append(f"Tone: {style.emotion}.")
+            parts.append(cls._EMOTION_NOTES.get(style.emotion, ""))
         if style and style.tone:
-            parts.append(f"Delivery: {style.tone}.")
+            parts.append(f"Adjust gently for the caller: {style.tone}.")
         return " ".join(p for p in parts if p)
 
     async def stream(self, text: str, style: Style | None = None) -> AsyncIterator[bytes]:

@@ -138,7 +138,9 @@ async def test_openai_tts_keeps_samples_whole_and_wraps_errors():
     out = [c async for c in tts.stream("Hello there.", Style(speed=1.2, emotion="calm"))]
     assert all(len(c) % 2 == 0 for c in out) and b"".join(out) == b"\x01\x02\x03\x04\x05\x06"
     assert tts.chars == len("Hello there.")
-    assert speech.kwargs["response_format"] == "pcm" and "faster" in speech.kwargs["instructions"]
+    instr = speech.kwargs["instructions"]
+    assert speech.kwargs["response_format"] == "pcm" and "quicker" in instr
+    assert instr.startswith(OpenAITTS.PERSONA) and "Tone: calm" not in instr  # one persona, no raw labels
 
     with pytest.raises(TTSError, match="bad key"):
         [c async for c in OpenAITTS(client=_FakeClient(_FakeSpeech([], fail=True))).stream("Hi")]
