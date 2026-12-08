@@ -45,10 +45,14 @@ Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 - **Streamed, grounded answers**: LLM tokens stream through a per-sentence grounding gate (`SentenceGate`). Each sentence is spoken as soon as it is complete and verified, and the gate closes at the first unverified sentence, so speech starts before the full answer is generated. Sentence-level TTS keeps two sentences of lookahead. An opening sentence that repeats the acknowledgement is dropped.
 - **Voice cues** (`backend/voice/cues.py`): speaking rate, loudness against the user's earlier turns, interruptions, and frustrated or hesitant wording are passed to the LLM ("How the user sounded…") and to TTS as a delivery tone (gpt-4o-mini-tts `instructions`).
 - **Prosody**: per-sentence speed and emotion (slower for figures, calmer for caveats) via Cartesia `generation_config`.
+- **Preemptive generation** (LiveKit-style): at the endpoint probe, the whole turn (LLM, tools, grounding) starts on a scratch copy of the session, and its speech is held back. If the final transcript and cues match, it is adopted; otherwise it is discarded without touching the session (`ResearchService.speculate/adopt/discard`).
+- **Fast relay prefix** (after RelayS2S): a small, non-reasoning model (`gpt-4o-mini`, `OPENAI_PREFIX_MODEL`) writes a few opening words ("Alright, Apple's margins."). They are synthesized during the probe and played the moment the turn ends. A rule verifier rejects figures, questions, stalling phrases and anything over eight words. The main LLM is told an opener was spoken, so it skips its preamble and leads with the headline. Offline, a rule-based stand-in is used.
+- **Smart Turn** (optional, `--turn smart`): Pipecat's Smart Turn v3.2 audio model (about 7 ms on CPU) is *fused* with the text rule. Text that sounds unfinished always waits; otherwise the audio must reach P(done) ≥ 0.15. On its own it was unreliable on our test speech, so it only vetoes.
+- **emotion2vec** (optional, `--emotion emotion2vec`): emotion2vec+ base classifies the turn audio (about 45 ms on CPU). It runs while STT finishes, and confident angry, sad or happy labels are added to the voice cues.
 - **Agent backchannels**: "mm-hmm" during long user turns.
 - **History truncation**: after an interruption, the assistant's history keeps only the words actually heard.
 
-Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must run on a simulated clock for deterministic tests. No smart-turn ONNX model, because the text-based semantic probe needs no extra model. No speculative LLM start yet (see the research doc's next steps). The simulated LLM now charges generation time (300 chars/s), so offline answer latencies are higher than in earlier runs, and the first live results below predate streaming. The baseline streams TTS so it is a fair comparison, not a straw man; `tts_mode="full"` is still available.
+Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must run on a simulated clock for deterministic tests. Smart Turn and emotion2vec are optional extras, off in the offline benchmark: synthetic audio makes them meaningless, and the text rule keeps runs deterministic. The simulated LLM now charges generation time (300 chars/s), so offline answer latencies are higher than in earlier runs, and the first live results below predate streaming. The baseline streams TTS so it is a fair comparison, not a straw man; `tts_mode="full"` is still available.
 
 ### Scenarios and metrics
 
@@ -61,12 +65,12 @@ Nine scripted conversations live in `benchmarks/scenarios/`: simple question, pa
 
 Offline (`--mode fake`, the default) uses fake STT, TTS and LLM providers on a **virtual clock**, so runs are fast and bit-for-bit reproducible. The GPT-Live arm uses a simulator in this mode, so its offline numbers say nothing about GPT-Live itself.
 
-Latest offline run (simulated providers; this checks the plumbing and the expected differences, it does not measure real latency):
+Latest offline run (simulated providers; this checks the plumbing and the expected differences, it does not measure real latency). Preemptive generation and the relay prefix cut enhanced answer time from 4387 to 3439 ms:
 
 | Metric | baseline | enhanced | gpt_live (simulator) |
 |---|---|---|---|
-| First audio p50 (ms) | 4300 | 1180 | 500 |
-| Answer p50 (ms) | 7790 | 4387 | 7274 |
+| First audio p50 (ms) | 4300 | 1100 | 500 |
+| Answer p50 (ms) | 7790 | 3439 | 7274 |
 | Content OK | 10/11 (echo) | 11/11 | 11/11 |
 | Cut user off on a pause | yes | no | yes |
 | Stopped on a backchannel | yes | no | yes |
@@ -120,6 +124,7 @@ Choose an arm, press **Start call**, wait for "speak now", and talk. The page st
 
 - `--tts openai` is needed for the cascade arms while Cartesia has no credit. Omit it to use Cartesia.
 - `--llm rule` uses the deterministic planner for research, which costs nothing. Speech recognition and GPT-Live still use OpenAI.
+- `--turn smart --emotion emotion2vec` turns on the local Smart Turn and emotion2vec models for the enhanced arm. Install them first with `uv sync --extra smart-turn --extra emotion` (about 1 GB, CPU only). The models download from Hugging Face on first use.
 - `--max-minutes N` hard-caps each call (default 3). GPT-Live costs about $0.05/min.
 - `--market live` answers price questions from live Yahoo Finance daily bars (free, no key). The default is the frozen price snapshot, which matches the SEC data date.
 - The server listens on localhost only. Traces go to `results/demo/`.

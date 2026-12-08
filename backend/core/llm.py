@@ -135,6 +135,17 @@ def _names(text: str) -> list[str]:
     return [p.strip() for p in SPLIT.split(stripped) if p and p.strip()][:4]
 
 
+OPENER_HINT = "opening line has already been spoken"
+PREFACE = re.compile(r"^Here's (?P<name>.+?), based on its SEC filings\.\s+(?P<first>\S)")
+LEGAL_SUFFIX = re.compile(r",? (?:Inc|Corp|Corporation|Ltd|Limited|Co)\.?$")
+
+
+def _headline(m: re.Match[str]) -> str:
+    name = LEGAL_SUFFIX.sub("", m["name"])
+    own = f"{name}'" if name.endswith("s") else f"{name}'s"
+    return f"{own} r" if m["first"] == "R" else f"For {name}, {m['first'].lower()}"
+
+
 class RuleBasedLLM:
     """Deterministic offline stand-in so the full pipeline runs without spending API credits.
 
@@ -151,7 +162,14 @@ class RuleBasedLLM:
         user_text = messages[turn_start]["content"]
         results = [json.loads(m["content"]) for m in messages[turn_start:] if m["role"] == "tool"]
         available = {t["function"]["name"] for t in tools}
+        resp = self._route(user_text, results, available)
+        opener = any(m["role"] == "system" and OPENER_HINT in str(m.get("content", "")) for m in messages)
+        if opener and resp.content and not resp.tool_calls:
+            # as prompted: lead with the headline, folding the company name into it
+            resp.content = PREFACE.sub(_headline, resp.content, count=1)
+        return resp
 
+    def _route(self, user_text: str, results: list[dict[str, Any]], available: set[str]) -> LLMResponse:
         explain = EXPLAIN.search(user_text)
         if explain and "explain_metric" in available:
             return self._explain(explain.group(1), results)

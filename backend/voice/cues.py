@@ -13,6 +13,7 @@ import statistics
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
+from .emotion import Emotion
 from .tts import Style
 
 Mood = Literal["neutral", "frustrated", "rushed", "hesitant"]
@@ -26,6 +27,7 @@ _HEDGES = re.compile(r"\b(?:um+|uh+|er+|hmm+|i think|maybe|not sure|i guess|kind
 FAST_WPS = 4.2  # words per second of voiced audio; pauses are excluded, so this runs higher than overall rate
 SLOW_WPS = 2.0
 LOUD_DB = 6.0
+EMOTION_MIN_SCORE = 0.6  # emotion2vec is confident on clear cases; below this its label is noise
 
 TONES: dict[Mood, str | None] = {
     "neutral": None,
@@ -60,7 +62,9 @@ class VoiceCues:
     def __init__(self) -> None:
         self._levels: list[float] = []
 
-    def describe(self, text: str, voiced_ms: float, mean_db: float | None, *, interrupted: bool = False) -> Cues:
+    def describe(self, text: str, voiced_ms: float, mean_db: float | None, *, interrupted: bool = False,
+                 emotion: Emotion | None = None, commit: bool = True) -> Cues:
+        """`commit=False` peeks without adding this turn to the loudness baseline (used for speculation)."""
         labels: list[str] = []
         words = len(_WORDS.findall(text))
         wps = words / (voiced_ms / 1000) if voiced_ms >= 800 and words >= 3 else None
@@ -75,15 +79,25 @@ class VoiceCues:
                     labels.append("louder than earlier")
                 elif delta <= -LOUD_DB:
                     labels.append("quieter than earlier")
-            self._levels.append(mean_db)
+            if commit:
+                self._levels.append(mean_db)
         if fast:
             labels.append("speaking fast")
         elif slow:
             labels.append("speaking slowly")
         if interrupted:
             labels.append("interrupted you")
-        frustrated = bool(_FRUSTRATED.search(text)) or (loud and (fast or interrupted))
-        hesitant = len(_HEDGES.findall(text)) >= 2 or (slow and bool(_HEDGES.search(text)))
+        heard = emotion.label if emotion is not None and emotion.score >= EMOTION_MIN_SCORE else None
+        if heard in ("angry", "disgusted"):
+            labels.append("voice sounds annoyed")
+        elif heard in ("sad", "fearful"):
+            labels.append("voice sounds uneasy")
+        elif heard == "happy":
+            labels.append("voice sounds upbeat")
+        frustrated = (bool(_FRUSTRATED.search(text)) or (loud and (fast or interrupted))
+                      or heard in ("angry", "disgusted"))
+        hesitant = (len(_HEDGES.findall(text)) >= 2 or (slow and bool(_HEDGES.search(text)))
+                    or heard in ("sad", "fearful"))
         if frustrated:
             labels.append("sounds frustrated")
             mood: Mood = "frustrated"

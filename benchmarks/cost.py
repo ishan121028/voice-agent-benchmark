@@ -47,6 +47,8 @@ class Providers:
     tts: str = "fake"  # fake | cartesia | openai
     llm: str = "rule"  # rule | openai
     live: str = "fake"  # fake | openai
+    turn: str = "text"  # text | smart  (local Smart Turn model, fused with the text rule)
+    emotion: str = "none"  # none | emotion2vec  (local model)
 
 
 def run_cost(stats: dict[str, Any], providers: Providers, prices: Prices) -> dict[str, float]:

@@ -14,17 +14,20 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal
 
 from backend.core.llm import LLMResponse, ReasoningLLM
-from backend.core.service import ResearchService
+from backend.core.service import ResearchService, Speculation, same_utterance
 from backend.core.turns import classify_utterance
 
 from .audio import rms_db
 from .clock import Clock
 from .cues import Cues, TurnLevel, VoiceCues
-from .endpoint import SemanticEndpoint, SilenceEndpoint, looks_complete
+from .emotion import Emotion, EmotionModel
+from .endpoint import SemanticEndpoint, SilenceEndpoint
 from .playback import Segment, Speaker, TextEvent
 from .prosody import restates, split_sentences, style_for
+from .relay import PrefixModel
 from .stt import STTStream
 from .tts import TTS, Style, TTSError, synthesize_all
+from .turn_detector import TextTurnDetector, TurnDetector, pcm24k_to_16k
 from .vad import EnergyVAD, SpeechTracker
 
 log = logging.getLogger(__name__)
@@ -65,6 +68,12 @@ class CascadeConfig:
     backchannel_cooldown_ms: int = 8000
     truncate_history: bool = False
     skip_restated_preface: bool = False  # drop an opening sentence that repeats the ack just spoken
+    # Preemptive generation (LiveKit-style): at the endpoint probe, run the whole turn on a scratch copy of the
+    # session with its audio held back; adopt it if the final transcript matches, else discard it.
+    preemptive: bool = False
+    # RelayS2S-style fast prefix: a small model's few opening words, synthesized during the probe and played
+    # the instant the turn ends, while the main pipeline (told an opener was spoken) prepares the answer.
+    relay_prefix: bool = False
     preroll_ms: int = 200
 
 
@@ -83,6 +92,8 @@ ENHANCED = CascadeConfig(
     agent_backchannel=True,
     truncate_history=True,
     skip_restated_preface=True,
+    preemptive=True,
+    relay_prefix=True,
 )
 PRESETS = {"baseline": BASELINE, "enhanced": ENHANCED}
 
@@ -112,6 +123,21 @@ class DelayedLLM:
         return resp.model_copy(update={"first_token_ms": self.delay_ms})
 
 
+TURN_AUDIO_BYTES = 8 * 24000 * 2  # the last 8 s of the user's turn (PCM16, 24 kHz): Smart Turn's window
+
+
+@dataclass
+class Ahead:
+    """Work started at the endpoint probe for one user-turn generation, before the turn is confirmed over."""
+
+    gen: int
+    text: str
+    emotion: asyncio.Task | None = None
+    prepared: asyncio.Task | None = None  # computes cues, then starts the speculation
+    spec: Speculation | None = None
+    prefix: asyncio.Task | None = None  # -> (text, pcm) | None
+
+
 @dataclass
 class AgentEvent:
     t_ms: float
@@ -121,7 +147,8 @@ class AgentEvent:
 
 class CascadeAgent:
     def __init__(self, config: CascadeConfig, *, service_factory: ServiceFactory, stt: STTStream, tts: TTS,
-                 clock: Clock, session_id: str = "voice") -> None:
+                 clock: Clock, session_id: str = "voice", turn_detector: TurnDetector | None = None,
+                 emotion_model: EmotionModel | None = None, prefix_model: PrefixModel | None = None) -> None:
         self.config, self.name = config, config.name
         self.clock, self.stt, self.tts, self.session_id = clock, stt, tts, session_id
         self.service = (service_factory(self._on_service_event, stream=True) if config.stream_answers
@@ -160,6 +187,15 @@ class CascadeAgent:
         self._last_queued_ms = 0.0  # when agent audio was last queued
         self._fillers_left = list(config.fillers)
         self._said: dict[int, list[Segment]] = {}  # streamed sentences per response sequence
+        self.turn_detector = turn_detector or TextTurnDetector()
+        self.emotion_model = emotion_model if config.voice_cues else None
+        self.prefix_model = prefix_model if config.relay_prefix else None
+        self._need_audio = self.turn_detector.name != "text" or self.emotion_model is not None
+        self._turn_audio = bytearray()
+        self._probe_complete: bool | None = None
+        self._ahead: Ahead | None = None
+        self._held: dict[str, list[tuple[str, dict[str, Any]]]] = {}  # speculative service events, by scratch id
+        self._live_scratch: str | None = None  # the adopted speculation whose events are now live
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -174,6 +210,7 @@ class CascadeAgent:
                 self._cache[f"filler:{text}"] = await synthesize_all(self.tts, text, style)
 
     async def stop(self) -> None:
+        self._drop_ahead("stopped")
         for t in list(self._tasks):
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -193,6 +230,11 @@ class CascadeAgent:
                 for k, v in (ev.get("usage") or {}).items():
                     if isinstance(v, int):
                         usage[k] += v
+        if self.prefix_model is not None:
+            for k, v in self.prefix_model.usage.items():
+                usage[k] += v
+            if self.prefix_model.usage:
+                models.add(self.prefix_model.model)
         return {
             "stt_audio_seconds": round(self.stt.audio_seconds, 2),
             "tts_chars": self.tts.chars,
@@ -248,12 +290,17 @@ class CascadeAgent:
             if tr.update(voiced):
                 self._on_onset(t_ms)
             return
+        if self._need_audio:
+            self._turn_audio += frame
+            if len(self._turn_audio) > TURN_AUDIO_BYTES:
+                del self._turn_audio[:len(self._turn_audio) - TURN_AUDIO_BYTES]
         was_silent = tr.silence_ms > 0
         tr.update(voiced)
         if voiced:
             if was_silent:
                 self._gen += 1
                 self._probing = False
+                self._drop_ahead("speech_resumed")
             if self._stt_open:
                 self.stt.send(frame, t_ms)
             else:  # speech resumed after a probe commit: reopen with pre-roll so the first syllable is kept
@@ -272,6 +319,9 @@ class CascadeAgent:
     # ------------------------------------------------------------------ user turn
     def _on_onset(self, t_ms: float) -> None:
         self._commits, self._probe_text, self._probing = [], None, False
+        self._drop_ahead("new_turn")
+        if self._need_audio:
+            self._turn_audio = bytearray(b"".join(f for f, _ in self._preroll))
         self._level = TurnLevel()
         self._gen += 1
         self._barge = self.busy
@@ -302,7 +352,8 @@ class CascadeAgent:
     def _check_endpoint(self, t_ms: float) -> None:
         silence = self._tracker.silence_ms
         probe_text = self._probe_text if self._probe_gen == self._gen else None
-        decision = self.endpoint.decide(silence, probe_text)
+        decision = self.endpoint.decide(silence, probe_text,
+                                        self._probe_complete if probe_text is not None else None)
         if self._barge and probe_text is not None and classify_utterance(probe_text) != "substantive":
             decision = "end"  # a backchannel over our speech: resolve now, don't hold the duck for 1.5 s
         if decision == "probe" and not self._probing:
@@ -317,10 +368,24 @@ class CascadeAgent:
         text = await self._transcript_so_far()
         if gen != self._gen:
             return
+        audio = pcm24k_to_16k(bytes(self._turn_audio)) if self._need_audio else None
+        emotion = None
+        if self.emotion_model is not None and audio is not None and text:
+            emotion = self._spawn(self.emotion_model.classify(audio), "emotion")
+        verdict = await self.turn_detector.verdict(text, audio)
+        if gen != self._gen:
+            if emotion is not None:
+                emotion.cancel()
+            return
         self._probe_gen, self._probe_text, self._probing = gen, text, False
-        self._event("probe", text=text, complete=looks_complete(text))
+        self._probe_complete = verdict.complete
+        self._event("probe", text=text, complete=verdict.complete, turn_prob=verdict.probability)
         cfg = self.config
-        if (cfg.agent_backchannel and not self.busy and text and not looks_complete(text)
+        if text and (cfg.preemptive or self.prefix_model is not None):
+            self._start_ahead(gen, text, emotion)
+        elif emotion is not None:
+            self._ahead = Ahead(gen, text, emotion=emotion)
+        if (cfg.agent_backchannel and not self.busy and text and not verdict.complete
                 and self._tracker.speech_ms >= cfg.backchannel_min_user_ms
                 and self._tracker.silence_ms >= cfg.backchannel_after_silence_ms
                 and self._now - self._last_backchannel_ms >= cfg.backchannel_cooldown_ms
@@ -329,23 +394,103 @@ class CascadeAgent:
             self.speaker.play("backchannel", cfg.backchannel_text, self._cache["backchannel"], gain_db=-4.0)
             self._event("agent_backchannel")
 
+    # ------------------------------------------------------------------ work ahead of the end of turn
+    def _start_ahead(self, gen: int, text: str, emotion: asyncio.Task | None) -> None:
+        self._drop_ahead("reprobe")
+        ahead = Ahead(gen, text, emotion=emotion)
+        self._ahead = ahead
+        if self.busy or self._barge or self._truncations or classify_utterance(text) != "substantive":
+            return  # talking over the agent, or a backchannel: nothing to prepare
+        voiced_ms, mean_db = self._tracker.speech_ms, self._level.mean_db
+        if self.config.preemptive:
+            ahead.prepared = self._spawn(self._speculate(ahead, voiced_ms, mean_db), "speculate")
+        if self.prefix_model is not None:
+            ahead.prefix = self._spawn(self._make_prefix(text), "prefix")
+
+    async def _speculate(self, ahead: Ahead, voiced_ms: float, mean_db: float | None) -> None:
+        cues = None
+        if self.config.voice_cues:
+            emotion = await self._await_emotion(ahead.emotion)
+            cues = self._cue_model.describe(ahead.text, voiced_ms, mean_db, emotion=emotion, commit=False)
+        if self._ahead is not ahead:
+            return
+        spec = self.service.speculate(self.session_id, ahead.text, voice_cues=cues.text if cues else None,
+                                      opener_spoken=self.prefix_model is not None)
+        if spec is not None:
+            self._held[spec.scratch_id] = []
+            ahead.spec = spec
+            self._event("speculation_started", text=ahead.text)
+
+    async def _await_emotion(self, task: asyncio.Task | None) -> Emotion | None:
+        if task is None:
+            return None
+        try:
+            emotion = await asyncio.shield(task)
+        except Exception as exc:  # noqa: BLE001 - emotion is optional colour, never fatal
+            self._event("emotion_failed", error=repr(exc)[:120])
+            return None
+        if emotion is not None:
+            self._event("emotion", label=emotion.label, score=emotion.score)
+        return emotion
+
+    def _drop_ahead(self, reason: str) -> None:
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            self._cancel_ahead(ahead, reason)
+
+    def _cancel_ahead(self, ahead: Ahead, reason: str) -> None:
+        for task in (ahead.prepared, ahead.prefix, ahead.emotion):
+            if task is not None and not task.done():
+                task.cancel()
+        if ahead.spec is not None:
+            self._discard(ahead.spec, reason)
+
+    def _discard(self, spec: Speculation, reason: str) -> None:
+        self._held.pop(spec.scratch_id, None)
+        self._event("speculation_discarded", reason=reason)
+        self._spawn(self.service.discard(spec), "discard")
+
+    async def _make_prefix(self, text: str) -> tuple[str, bytes] | None:
+        assert self.prefix_model is not None
+        last = next((s.text for s in reversed(self.speaker.history)
+                     if s.kind in ("answer", "question", "info") and s.text), None)
+        try:
+            prefix = await self.prefix_model.prefix(text, last_agent=last)
+            if not prefix:
+                return None
+            style = Style(speed=1.05, emotion="content") if self.config.prosody else None
+            return prefix, await synthesize_all(self.tts, prefix, style)
+        except Exception as exc:  # noqa: BLE001 - a missing prefix only costs latency
+            self._event("prefix_failed", error=repr(exc)[:120])
+            return None
+
+    # ------------------------------------------------------------------ end of turn
     def _end_turn(self, t_ms: float) -> None:
         if self._stt_open:
             self._commit()
         commits, barge = list(self._commits), self._barge
         voiced_ms, mean_db = self._tracker.speech_ms, self._level.mean_db
+        ahead = self._ahead if self._ahead is not None and self._ahead.gen == self._gen else None
+        if ahead is None:
+            self._drop_ahead("stale")
+        self._ahead = None
+        audio = bytes(self._turn_audio) if self._need_audio else b""
         self._tracker.reset()
         self._barge, self._probing, self._probe_text = False, False, None
         self._commits = []
         self._event("turn_end", barge=barge)
-        self._spawn(self._finish_turn(commits, barge, voiced_ms, mean_db), "finish_turn")
+        self._spawn(self._finish_turn(commits, barge, voiced_ms, mean_db, ahead, audio), "finish_turn")
 
     async def _finish_turn(self, commits: list[asyncio.Task[str]], barge: bool, voiced_ms: float = 0.0,
-                           mean_db: float | None = None) -> None:
+                           mean_db: float | None = None, ahead: Ahead | None = None, audio: bytes = b"") -> None:
         texts = await asyncio.gather(*commits, return_exceptions=True)
         text = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
         kind = classify_utterance(text)
         self._event("transcript", text=text, utterance=kind)
+        same = ahead is not None and same_utterance(ahead.text, text)
+        if ahead is not None and (not same or kind == "empty" or (barge and kind != "substantive")):
+            self._cancel_ahead(ahead, "transcript_changed" if not same else "not_a_turn")
+            ahead = None
         if barge:
             if kind != "substantive":
                 self.speaker.duck_db = 0.0
@@ -356,13 +501,34 @@ class CascadeAgent:
             return
         cues = None
         if self.config.voice_cues and kind == "substantive":
-            cues = self._cue_model.describe(text, voiced_ms, mean_db, interrupted=barge)
+            emotion_task = ahead.emotion if ahead is not None else None
+            if emotion_task is None and self.emotion_model is not None and audio:
+                emotion_task = self._spawn(self.emotion_model.classify(pcm24k_to_16k(audio)), "emotion")
+            emotion = await self._await_emotion(emotion_task)
+            cues = self._cue_model.describe(text, voiced_ms, mean_db, interrupted=barge, emotion=emotion)
             self._event("voice_cues", labels=cues.labels, mood=cues.mood)
+        opener = self.prefix_model is not None and kind == "substantive"
+        spec = None
+        if ahead is not None and ahead.prepared is not None:
+            await asyncio.gather(ahead.prepared, return_exceptions=True)
+            spec = ahead.spec
+            if spec is not None and not spec.matches(text, cues.text if cues else None, opener):
+                self._discard(spec, "cues_changed")
+                spec = None
+        prefix = None
+        if opener:
+            prefix = ahead.prefix if ahead is not None and ahead.prefix is not None else None
+            if prefix is None:
+                prefix = self._spawn(self._make_prefix(text), "prefix")
+        elif ahead is not None and ahead.prefix is not None:
+            ahead.prefix.cancel()
         self._seq += 1
         self._cues = cues
         if self._respond_task is not None and not self._respond_task.done():
             self._respond_task.cancel()
-        self._respond_task = self._spawn(self._respond(self._seq, text, cues.text if cues else None), "respond")
+        self._respond_task = self._spawn(
+            self._respond(self._seq, text, cues.text if cues else None, spec=spec, prefix=prefix, opener=opener),
+            "respond")
 
     def _interrupt(self, t_ms: float, *, reason: str) -> None:
         self._seq += 1  # anything still in flight is now stale
@@ -388,6 +554,14 @@ class CascadeAgent:
         return self._cues.apply(style) if self._cues else style
 
     def _on_service_event(self, kind: str, payload: dict[str, Any]) -> None:
+        sid = payload.get("session_id")
+        if sid not in (None, self.session_id, self._live_scratch):
+            if sid in self._held:
+                self._held[sid].append((kind, payload))  # speculative: hold until adopted
+            return
+        self._handle_service_event(kind, payload)
+
+    def _handle_service_event(self, kind: str, payload: dict[str, Any]) -> None:
         if kind == "say" and self.config.stream_answers:
             self._say(payload)
             return
@@ -440,8 +614,33 @@ class CascadeAgent:
                 return
             await self.clock.sleep_ms(100)
 
-    async def _respond(self, seq: int, text: str, voice_cues: str | None = None) -> None:
+    async def _play_prefix(self, seg: Segment, seq: int, task: asyncio.Task) -> None:
+        try:
+            result = await asyncio.gather(task, return_exceptions=True)
+            result = result[0] if not isinstance(result[0], BaseException) else None
+            if seq != self._seq or result is None or self._said.get(seq):
+                if result is not None:
+                    self._event("prefix_dropped", text=result[0])
+                return  # stale, empty, or the answer already caught up: don't hold it back
+            prefix, pcm = result
+            seg.text = prefix
+            self._ack_said, self._last_queued_ms = (seq, prefix), self._now
+            self.speaker.append(seg, pcm)
+            self._event("prefix", text=prefix)
+        finally:
+            self.speaker.close(seg)
+
+    async def _respond(self, seq: int, text: str, voice_cues: str | None = None, *,
+                       spec: Speculation | None = None, prefix: asyncio.Task | None = None,
+                       opener: bool = False) -> None:
         self._last_queued_ms = self._now
+        if prefix is not None:
+            seg = self.speaker.open("ack", "")  # reserve the slot so the prefix plays before the answer
+            self._spoke_seq = seq
+            if prefix.done():
+                await self._play_prefix(seg, seq, prefix)
+            else:
+                self._spawn(self._play_prefix(seg, seq, prefix), "prefix")
         filler = None
         if self.config.filler_after_ms is not None:
             filler = self._spawn(self._filler(seq), "filler")
@@ -449,7 +648,15 @@ class CascadeAgent:
             if self._truncations:
                 pending, self._truncations = self._truncations, []
                 await asyncio.wait(pending)  # unlike gather, a cancelled wait leaves the edits running
-            resp = await self.service.handle_utterance(self.session_id, text, voice_cues=voice_cues)
+            if spec is not None:
+                self._live_scratch = spec.scratch_id
+                self._event("speculation_adopted", text=text, held=len(self._held.get(spec.scratch_id, [])))
+                for kind_, payload in self._held.pop(spec.scratch_id, []):
+                    self._handle_service_event(kind_, payload)
+                resp = await self.service.adopt(spec)
+            else:
+                resp = await self.service.handle_utterance(self.session_id, text, voice_cues=voice_cues,
+                                                           opener_spoken=opener)
         finally:
             if filler is not None:
                 filler.cancel()

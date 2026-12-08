@@ -50,7 +50,7 @@ _LABEL_NOUNS = {"class", "series", "type", "grade", "plan", "option", "share", "
 class EndpointPolicy(Protocol):
     probe_silence_ms: int | None
 
-    def decide(self, silence_ms: int, transcript: str | None) -> Decision: ...
+    def decide(self, silence_ms: int, transcript: str | None, complete: bool | None = None) -> Decision: ...
 
 
 @dataclass
@@ -58,7 +58,7 @@ class SilenceEndpoint:
     silence_ms: int = 800
     probe_silence_ms: int | None = None
 
-    def decide(self, silence_ms: int, transcript: str | None) -> Decision:
+    def decide(self, silence_ms: int, transcript: str | None, complete: bool | None = None) -> Decision:
         return "end" if silence_ms >= self.silence_ms else "wait"
 
 
@@ -67,8 +67,9 @@ class SemanticEndpoint:
     probe_silence_ms: int | None = 250
     max_silence_ms: int = 1500
 
-    def decide(self, silence_ms: int, transcript: str | None) -> Decision:
-        """`transcript` is None until the probe returns."""
+    def decide(self, silence_ms: int, transcript: str | None, complete: bool | None = None) -> Decision:
+        """`transcript` is None until the probe returns. `complete` is a turn detector's verdict on it;
+        without one, the word rule decides."""
         if silence_ms >= self.max_silence_ms:
             return "end"
         assert self.probe_silence_ms is not None
@@ -76,4 +77,4 @@ class SemanticEndpoint:
             return "wait"
         if transcript is None:
             return "probe"
-        return "end" if looks_complete(transcript) else "wait"
+        return "end" if (looks_complete(transcript) if complete is None else complete) else "wait"

@@ -45,6 +45,7 @@ class ResearchState(TypedDict, total=False):
     response: dict[str, Any] | None
     voice_cues: str | None  # how the user sounded this turn, e.g. "speaking fast; sounds frustrated"
     preamble_spoken: bool  # a streamed tool-call preamble was voiced this turn
+    opener_spoken: bool  # the voice layer speaks its own opening line (fast prefix); skip preambles and acks
     streamed: list[str] | None  # sentences of the latest draft already voiced (streaming only)
     stream_failed: bool  # the latest draft had a sentence that failed grounding mid-stream
 
@@ -81,7 +82,8 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             "response": None, "phase": transition({**state, "phase": None}, "RESOLVE_COMPANY"),
             "resolved": state.get("resolved", {}), "evidence": state.get("evidence", {}),
             "stale_ids": state.get("stale_ids", []), "company": state.get("company"),
-            "voice_cues": state.get("voice_cues"), "preamble_spoken": False, "streamed": None, "stream_failed": False,
+            "voice_cues": state.get("voice_cues"), "preamble_spoken": bool(state.get("opener_spoken")),
+            "opener_spoken": bool(state.get("opener_spoken")), "streamed": None, "stream_failed": False,
         }
 
     def context_message(state: ResearchState) -> dict[str, str]:
@@ -89,6 +91,9 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         content = f"Today's date: {deps.today.isoformat()}. Companies resolved this session: {resolved}."
         if state.get("voice_cues"):
             content += f" How the user sounded this turn: {state['voice_cues']}."
+        if state.get("opener_spoken"):
+            content += (" A short opening line has already been spoken to the user this turn: call tools without"
+                        " a preamble and start the answer directly with the headline.")
         return {"role": "system", "content": content}
 
     async def reason(state: ResearchState) -> Command:
@@ -104,13 +109,14 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         gate = None
         if deps.stream:
             known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
-            gate = SentenceGate(known, lambda text: deps.on_event("say", {"revision": state["revision"], "text": text}))
+            gate = SentenceGate(known, lambda text: deps.on_event("say", {"session_id": state["session_id"], "revision": state["revision"], "text": text}))
             if getattr(deps.llm, "streams", False):
                 resp = await deps.llm.complete(messages, tool_schemas, on_text=gate.feed)
             else:
                 resp = await deps.llm.complete(messages, tool_schemas)
                 gate.feed(resp.content or "")
-            gate.finish()
+            if not (resp.tool_calls and state.get("opener_spoken")):
+                gate.finish()  # with an opener already spoken, a held-back tool-call preamble is dropped
         else:
             resp = await deps.llm.complete(messages, tool_schemas)
         emit(state, "llm_call", model=resp.model, latency_ms=round(resp.latency_ms, 1), usage=resp.usage,
@@ -162,7 +168,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                          if t in resolved]
                 if names:
                     text = spec.ack.format(name=names[0], names=" and ".join(names))
-                    deps.on_event("ack", {"revision": state["revision"], "text": text})
+                    deps.on_event("ack", {"session_id": state["session_id"], "revision": state["revision"], "text": text})
             try:
                 job = await jobs.run(
                     state["session_id"], state["revision"], call.name, checked.model_dump(mode="json"),

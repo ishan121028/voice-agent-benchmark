@@ -332,3 +332,22 @@ def test_marker_audible_time_is_interpolated_within_segment():
     assert _marker_audible_ms(log, "revenue", 0, 3500) is None  # not yet spoken by t1
     live = [TextEvent(100, "Its ", "live"), TextEvent(400, "rev", "live"), TextEvent(600, "enue ", "live")]
     assert _marker_audible_ms(live, "revenue", 0, 10_000) == 600
+
+
+def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
+    out, _, by, _ = e2e
+    recs = {(r["scenario"], r["arm"]): r["record"]
+            for r in map(json.loads, (out / "runs.jsonl").read_text().splitlines())}
+
+    def kinds(scn, arm="enhanced"):
+        return [e["kind"] for e in recs[(scn, arm)]["stats"]["events"]]
+
+    simple = kinds("simple_question")
+    assert "speculation_adopted" in simple and "speculation_discarded" not in simple
+    pause = kinds("pause_mid_turn")  # the probe on "Can you tell me about" must not become the answer
+    assert pause.count("speculation_started") == 2 and "speculation_discarded" in pause
+    assert by[("pause_mid_turn", "enhanced")]["turns"][0]["content_ok"]
+    log = recs[("simple_question", "enhanced")]["text_log"]
+    assert log[0]["kind"] == "ack" and not any(ch.isdigit() for ch in log[0]["text"])
+    assert log[1]["kind"] == "answer" and log[1]["t_ms"] >= log[0]["end_ms"]
+    assert not any(k.startswith(("specul", "prefix")) for k in kinds("simple_question", "baseline"))

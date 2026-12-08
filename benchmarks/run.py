@@ -60,6 +60,8 @@ def resolve_providers(args: argparse.Namespace) -> Providers:
         tts=args.tts or ("cartesia" if live else "fake"),
         llm=args.llm or ("openai" if live else "rule"),
         live=args.live or ("openai" if live else "fake"),
+        turn=args.turn,
+        emotion=args.emotion,
     )
 
 
@@ -152,6 +154,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tts", choices=["fake", "cartesia", "openai"])
     p.add_argument("--llm", choices=["rule", "openai"])
     p.add_argument("--live", choices=["fake", "openai"])
+    p.add_argument("--turn", choices=["text", "smart"], default="text",
+                   help="enhanced end-of-turn: word rule, or Smart Turn audio model fused with it (extra: smart-turn)")
+    p.add_argument("--emotion", choices=["none", "emotion2vec"], default="none",
+                   help="enhanced voice cues: add emotion2vec emotion from audio (extra: emotion)")
     p.add_argument("--audio", choices=["synthetic", "say"], default=None,
                    help="user voice; default synthetic offline, macOS `say` when real STT/GPT-Live must hear it")
     p.add_argument("--speed", type=float, default=None,

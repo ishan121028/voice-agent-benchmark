@@ -12,6 +12,11 @@ dependencies = [
     "websockets>=17.4",
 ]
 
+[project.optional-dependencies]
+# Audio end-of-turn model (Pipecat Smart Turn v3, ONNX) and speech emotion model (emotion2vec+ via FunASR).
+smart-turn = ["onnxruntime>=1.18", "transformers>=4.40", "huggingface-hub>=0.23"]
+emotion = ["funasr>=1.1", "torch>=2.2", "torchaudio>=2.2", "modelscope>=1.15"]
+
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 

@@ -87,14 +87,16 @@ class DemoSession:
         await self.send(json.dumps({"type": "status", "t_ms": t, "busy": bool(getattr(self.agent, "busy", False))}))
 
 
-def real_agent_factory(llm: str, tts: str = "cartesia", market: str = "fixture") -> AgentFactory:
+def real_agent_factory(llm: str, tts: str = "cartesia", market: str = "fixture", turn: str = "text",
+                       emotion: str = "none") -> AgentFactory:
     from backend.core.evidence import Snapshot
-    from benchmarks.arms import build_agent
+    from benchmarks.arms import build_agent, preload_local_models
     from benchmarks.cost import Providers
     from backend.voice.stt import ScriptOracle
 
     snapshot = Snapshot.load()
-    providers = Providers(stt="openai", tts=tts, llm=llm, live="openai")
+    providers = Providers(stt="openai", tts=tts, llm=llm, live="openai", turn=turn, emotion=emotion)
+    preload_local_models(providers)  # so the first call doesn't wait for model loading
     prices = None
     if market == "live":
         from backend.core.market import YahooMarket
@@ -175,7 +177,7 @@ async def serve_demo(host: str, port: int, factory: AgentFactory, *, arms: tuple
 async def _main(args: argparse.Namespace) -> None:
     from benchmarks.arms import ARMS
 
-    server = await serve_demo(args.host, args.port, real_agent_factory(args.llm, args.tts, args.market), arms=ARMS,
+    server = await serve_demo(args.host, args.port, real_agent_factory(args.llm, args.tts, args.market, args.turn, args.emotion), arms=ARMS,
                               max_minutes=args.max_minutes)
     print(f"Open http://{args.host}:{args.port} (Ctrl-C to stop). Calls are capped at {args.max_minutes} min.")
     await server.serve_forever()
@@ -193,6 +195,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-minutes", type=float, default=3.0)
     p.add_argument("--market", choices=["fixture", "live"], default="fixture",
                    help="share prices: frozen snapshot (matches the SEC data date) or live Yahoo daily bars")
+    p.add_argument("--turn", choices=["text", "smart"], default="text",
+                   help="enhanced end-of-turn: word rule, or Smart Turn audio model fused with it (extra: smart-turn)")
+    p.add_argument("--emotion", choices=["none", "emotion2vec"], default="none",
+                   help="enhanced voice cues: add emotion2vec emotion from audio (extra: emotion)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     load_env()

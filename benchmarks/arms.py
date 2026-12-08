@@ -12,13 +12,34 @@ from backend.core.tools import FixtureProvider
 from backend.core.trace import Tracer
 from backend.voice.cascade import CascadeAgent, DelayedLLM, make_config
 from backend.voice.clock import Clock
+from backend.voice.emotion import Emotion2Vec
 from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, WebSocketLiveConnection
+from backend.voice.relay import OpenAIPrefix, RuleBasedPrefix
 from backend.voice.stt import FakeSTT, OpenAIRealtimeSTT, ScriptOracle
 from backend.voice.tts import CartesiaTTS, FakeTTS, OpenAITTS
+from backend.voice.turn_detector import SmartTurnDetector
 
 from .cost import Providers
 
 ARMS = ("baseline", "enhanced", "gpt_live")
+
+
+_LOCAL_MODELS: dict[str, Any] = {}  # loaded once per process, shared by every agent
+
+
+def _local(name: str, make: Callable[[], Any]) -> Any:
+    if name not in _LOCAL_MODELS:
+        model = make()
+        model.load()
+        _LOCAL_MODELS[name] = model
+    return _LOCAL_MODELS[name]
+
+
+def preload_local_models(providers: Providers) -> None:
+    if providers.turn == "smart":
+        _local("smart_turn", SmartTurnDetector)
+    if providers.emotion == "emotion2vec":
+        _local("emotion2vec", Emotion2Vec)
 
 
 @dataclass
@@ -47,8 +68,15 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
                else FakeSTT(oracle, clock, latency_ms=timings.stt_latency_ms))
         tts = (CartesiaTTS() if providers.tts == "cartesia" else OpenAITTS() if providers.tts == "openai"
                else FakeTTS(clock, first_chunk_ms=timings.tts_first_chunk_ms, ms_per_char=timings.tts_ms_per_char))
-        return CascadeAgent(make_config(arm, **(overrides or {})), service_factory=service_factory, stt=stt,
-                            tts=tts, clock=clock)
+        config = make_config(arm, **(overrides or {}))
+        turn = _local("smart_turn", SmartTurnDetector) if providers.turn == "smart" and config.endpoint == "semantic" else None
+        emotion = (_local("emotion2vec", Emotion2Vec)
+                   if providers.emotion == "emotion2vec" and config.voice_cues else None)
+        prefix = None
+        if config.relay_prefix:
+            prefix = OpenAIPrefix() if providers.llm == "openai" else RuleBasedPrefix(clock)
+        return CascadeAgent(config, service_factory=service_factory, stt=stt, tts=tts, clock=clock,
+                            turn_detector=turn, emotion_model=emotion, prefix_model=prefix)
     if arm == "gpt_live":
         conn = WebSocketLiveConnection() if providers.live == "openai" else FakeLiveConnection(oracle, clock)
         return GPTLiveAgent(conn, service_factory=service_factory, clock=clock)
