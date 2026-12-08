@@ -21,6 +21,10 @@ class VoiceAgent(Protocol):
     async def stop(self) -> None: ...
 
     @property
+    def busy(self) -> bool:
+        """True while a reply is being prepared (research, LLM, TTS), even if the agent is silent."""
+
+    @property
     def text_log(self) -> list[TextEvent]:
         """What the agent said and when it became audible."""
 

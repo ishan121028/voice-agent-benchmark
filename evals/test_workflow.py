@@ -321,9 +321,11 @@ async def test_sqlite_checkpoint_survives_service_restart(tmp_path, snapshot):
 async def test_trace_jsonl_records_decisions_and_redacts_secrets(tmp_path, make_service):
     path = tmp_path / "trace.jsonl"
     tracer = Tracer(path)
-    tracer.emit("config", session_id="s", openai_api_key="sk-secret", model="m")
+    tracer.emit("config", session_id="s", openai_api_key="sk-secret", model="m", access_token="t",
+                usage={"prompt_tokens": 12, "completion_tokens": 3})
     events = [json.loads(line) for line in path.read_text().splitlines()]
-    assert events[0]["openai_api_key"] == "[redacted]"
+    assert events[0]["openai_api_key"] == events[0]["access_token"] == "[redacted]"
+    assert events[0]["usage"] == {"prompt_tokens": 12, "completion_tokens": 3}  # cost accounting needs these
 
     svc = make_service()
     await svc.handle_utterance("s", "Nvidia")

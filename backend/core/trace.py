@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-_SECRET_KEY = re.compile(r"(api[_-]?key|authorization|token|secret|password|cookie)", re.I)
+_SECRET_KEY = re.compile(r"(api[_-]?key|authorization|token(?!s)|secret|password|cookie)", re.I)  # "*_tokens" are usage counts
 _MAX_STR = 2000
 
 

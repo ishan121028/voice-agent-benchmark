@@ -107,6 +107,7 @@ async def run_scenario(scenario: Scenario, agent: VoiceAgent, *, clock: Clock, o
     pending = list(range(len(scenario.turns)))
     scheduled: list[_Scheduled] = []
     agent_active: list[bool] = []
+    engaged: list[bool] = []  # audible or still preparing a reply
     user_active: list[bool] = []
     mic_track: list[bytes] = []
     out_track: list[bytes] = []
@@ -125,7 +126,7 @@ async def run_scenario(scenario: Scenario, agent: VoiceAgent, *, clock: Clock, o
                 await clock.sleep_until_ms(t)
 
             if pending:
-                fire, timed = _trigger_ready(scenario.turns[pending[0]], scheduled, agent_active, tick)
+                fire, timed = _trigger_ready(scenario.turns[pending[0]], scheduled, agent_active, engaged, tick)
                 if fire:
                     i = pending.pop(0)
                     scheduled.append(_schedule(scenario.turns[i], rendered[i], tick, oracle, timed))
@@ -144,13 +145,14 @@ async def run_scenario(scenario: Scenario, agent: VoiceAgent, *, clock: Clock, o
             out = agent.read_output(t)
             prev_out = out
             agent_active.append(bool(rms_db(out) > ACTIVE_DB))
+            engaged.append(agent_active[-1] or bool(getattr(agent, "busy", False)))
             user_active.append(bool(voiced))
             if wav_path is not None:
                 mic_track.append(mic)
                 out_track.append(out)
             tick += 1
 
-            if not pending and scheduled and _finished(scenario, scheduled[-1], agent_active, tick):
+            if not pending and scheduled and _finished(scenario, scheduled[-1], agent_active, engaged, tick):
                 break
             if tick >= max_ticks:
                 timed_out = True
@@ -198,7 +200,8 @@ def _schedule(turn: Turn, rendered: tuple[list[bytes], list[tuple[int, int, str 
     return _Scheduled(turn, frames, voiced, tick, rec)
 
 
-def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[bool], tick: int) -> tuple[bool, bool]:
+def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[bool], engaged: list[bool],
+                   tick: int) -> tuple[bool, bool]:
     trig = turn.trigger
     delay = trig.delay_ms // FRAME_MS
     if trig.on == "start" or not scheduled:
@@ -217,20 +220,23 @@ def _trigger_ready(turn: Turn, scheduled: list[_Scheduled], agent_active: list[b
         return False, False
     if trig.on == "agent_speech_start":
         return tick >= prev_end + first + delay, False
-    # agent_done: the agent spoke, then stayed quiet for quiet_ms; fire `delay` after that
+    # agent_done: the agent spoke, then was quiet and idle for quiet_ms; fire `delay` after that.
+    # "Idle" matters for real backends: a filler line followed by seconds of research is not the end of a turn.
     quiet = trig.quiet_ms // FRAME_MS
-    last = max(i for i, a in enumerate(since) if a)
-    return len(since) - 1 - last >= quiet + delay, False
+    busy = engaged[prev_end:tick]
+    last = max(i for i, a in enumerate(busy) if a)
+    return len(busy) - 1 - last >= quiet + delay, False
 
 
-def _finished(scenario: Scenario, last: _Scheduled, agent_active: list[bool], tick: int) -> bool:
+def _finished(scenario: Scenario, last: _Scheduled, agent_active: list[bool], engaged: list[bool], tick: int) -> bool:
     end = last.start_tick + len(last.frames)
     if tick <= end:
         return False
-    since = agent_active[end:tick]
+    if engaged[-1] and not agent_active[-1]:
+        return False  # still preparing a reply; the scenario timeout bounds this
+    since = engaged[end:tick]
     quiet = scenario.end_quiet_ms // FRAME_MS
-    spoke = any(since)
-    if spoke:
+    if any(agent_active[end:tick]):
         last_active = max(i for i, a in enumerate(since) if a)
         return len(since) - 1 - last_active >= quiet
     return len(since) >= 20000 // FRAME_MS  # the agent never answered

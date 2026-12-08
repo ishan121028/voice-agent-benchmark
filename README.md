@@ -81,7 +81,7 @@ uv run python -m benchmarks.run --mode live --arms baseline,enhanced --scenarios
 uv run python -m benchmarks.run --mode live --reps 3 --max-usd 5     # full matrix, macOS `say` voices
 ```
 
-`--mode live` uses OpenAI realtime transcription, Cartesia TTS and GPT-Live. The reasoning LLM stays rule-based unless `--llm openai` is set, which keeps answers identical across arms. Override single components with `--stt/--tts/--llm/--live`. Real runs always use real-time pacing. When real STT or GPT-Live must hear the user, `--audio` defaults to macOS `say` voices (synthetic tones are refused, since they would waste paid minutes).
+`--mode live` uses OpenAI realtime transcription, Cartesia TTS, GPT-Live and gpt-4.1-mini for the shared research service (`--llm rule` keeps the deterministic rule-based planner instead). Override single components with `--stt/--tts/--llm/--live`. Real runs always use real-time pacing. When real STT or GPT-Live must hear the user, `--audio` defaults to macOS `say` voices (synthetic tones are refused, since they would waste paid minutes).
 
 Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend.
 

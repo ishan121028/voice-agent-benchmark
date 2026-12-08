@@ -11,3 +11,4 @@ benchmarks/*.jsonl
 benchmarks/traces/
 benchmarks/results/
 benchmarks/.cache/
+results/

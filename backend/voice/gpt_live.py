@@ -150,6 +150,7 @@ class GPTLiveAgent:
         self._input_text: list[str] = []
         self._consumed = 0
         self._tasks: set[asyncio.Task] = set()
+        self._busy_tasks: set[asyncio.Task] = set()
         self._recv_task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -192,12 +193,20 @@ class GPTLiveAgent:
             "events": [{"t_ms": e.t_ms, "kind": e.kind, **e.data} for e in self.events],
         }
 
+    @property
+    def busy(self) -> bool:
+        """True while a reply is being prepared, even if nothing is audible yet."""
+        return bool(self._busy_tasks)
+
     def _spawn(self, coro: Any, label: str) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
+        if label in ("delegate",):
+            self._busy_tasks.add(task)
 
         def done(t: asyncio.Task) -> None:
             self._tasks.discard(t)
+            self._busy_tasks.discard(t)
             if not t.cancelled() and t.exception() is not None:
                 self.errors.append(f"{label}: {t.exception()!r}")
                 log.error("%s failed", label, exc_info=t.exception())

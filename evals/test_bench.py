@@ -228,6 +228,21 @@ async def test_trigger_timeout_is_recorded(snapshot):
     assert rec.turns[1].trigger_timeout and m["turns"][1]["content_ok"] and not rec.timed_out
 
 
+
+@pytest.mark.parametrize("arm", ["enhanced", "gpt_live"])
+async def test_slow_research_after_filler_is_not_end_of_turn(snapshot, arm):
+    # Live failure: filler, then ~8 s of real LLM calls; the harness ended the run during the silence.
+    from benchmarks.arms import FakeTimings
+    for scn in load_scenarios("simple_question,clarification"):
+        clock, oracle = VirtualClock(), ScriptOracle()
+        agent = build_agent(arm, providers=FAKE, clock=clock, oracle=oracle, snapshot=snapshot,
+                            timings=FakeTimings(llm_delay_ms=3000))
+        rec = await run_scenario(scn, agent, clock=clock, oracle=oracle, voice=SyntheticVoice())
+        m = run_metrics(rec)
+        assert not rec.timed_out and not m["errors"], (scn.id, m)
+        assert all(t["content_ok"] for t in m["turns"]), (scn.id, m["turns"])
+        assert m["turns"][-1]["answer_ms"] is not None, (scn.id, m["turns"])
+
 # ---------------------------------------------------------------- preflight (no network)
 def test_preflight_reports_missing_keys_and_inaccessible_models(monkeypatch):
     import httpx

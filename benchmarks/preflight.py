@@ -91,7 +91,9 @@ async def smoke() -> list[Check]:
         t = CartesiaTTS()
         await t.start()
         try:
-            n = sum(len(c) async for c in t.stream("Preflight check."))
+            n = 0
+            async for chunk in t.stream("Preflight check."):
+                n += len(chunk)
         finally:
             await t.close()
         if not n:

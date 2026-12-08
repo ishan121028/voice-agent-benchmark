@@ -113,6 +113,7 @@ class CascadeAgent:
         self._preroll: collections.deque[tuple[bytes, float]] = collections.deque(
             maxlen=max(1, config.preroll_ms // 20))
         self._tasks: set[asyncio.Task] = set()
+        self._busy_tasks: set[asyncio.Task] = set()
         self._cache: dict[str, bytes] = {}
         # user turn state
         self._stt_open = False
@@ -171,12 +172,20 @@ class CascadeAgent:
         }
 
     # ------------------------------------------------------------------ helpers
+    @property
+    def busy(self) -> bool:
+        """True while a reply is being prepared, even if nothing is audible yet."""
+        return bool(self._busy_tasks)
+
     def _spawn(self, coro: Any, label: str) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
+        if label in ("finish_turn", "respond"):
+            self._busy_tasks.add(task)
 
         def done(t: asyncio.Task) -> None:
             self._tasks.discard(t)
+            self._busy_tasks.discard(t)
             if not t.cancelled() and t.exception() is not None:
                 self.errors.append(f"{label}: {t.exception()!r}")
                 log.error("%s failed", label, exc_info=t.exception())
