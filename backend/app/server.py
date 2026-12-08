@@ -17,7 +17,7 @@ import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -29,6 +29,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from backend.core.broker import BrokerStore, PaperAccount
 from backend.core.memory import UserMemory, connect
 from backend.demo import DemoSession
 from backend.voice.clock import Clock
@@ -38,9 +39,10 @@ from .store import AppStore, AuthError, User
 log = logging.getLogger("app")
 FRONTEND = Path(__file__).resolve().parent.parent.parent / "frontend"
 COOKIE = "va_session"
-MODES = {"cascade": "enhanced", "live": "gpt_live"}  # what the founder sees -> benchmark arm
+MODES = {"cascade": "enhanced", "live": "gpt_live_tools"}  # what the founder sees -> benchmark arm
 
-AgentFactory = Callable[[str, Clock, UserMemory], Any]
+# (arm, clock, the caller's memory, (BrokerStore, user id) for their paper account) -> agent
+AgentFactory = Callable[[str, Clock, UserMemory, tuple[BrokerStore, int]], Any]
 
 
 def _env_float(name: str, default: float) -> float:
@@ -78,9 +80,17 @@ class LoginLimiter:
         self._fails[key].append(time.monotonic())
 
 
-def create_app(factory: AgentFactory, settings: Settings | None = None, store: AppStore | None = None) -> Starlette:
+def create_app(factory: AgentFactory, settings: Settings | None = None, store: AppStore | None = None,
+               market: Any = None, today: date | None = None) -> Starlette:
+    """`market` and `today` value the paper accounts shown on the page; they default to the frozen snapshot,
+    and should match what the agents use."""
     settings = settings or Settings()
     store = store or AppStore(connect(settings.db_path))
+    if today is None or market is None:
+        from backend.core.market import FixtureMarket
+        from backend.core.tools import FixtureProvider
+        today = today or FixtureProvider().today
+        market = market or FixtureMarket(today=today)
     limiter = LoginLimiter()
     active: set[int] = set()
 
@@ -186,6 +196,20 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
     async def calls(_: Request, user: User) -> Response:
         return JSONResponse({"calls": store.recent_calls(user.id)})
 
+    # ------------------------------------------------------------ paper account
+    async def account(request: Request, user: User) -> Response:
+        acct = PaperAccount(store.broker, user.id, market, today=today)
+        if request.method == "POST" and (await body(request)).get("action") == "reset":
+            acct.reset()
+        portfolio = await acct.portfolio()
+        ev = {(e.ticker, e.metric): e.value for e in portfolio.evidence}
+        holdings = [{"ticker": h.ticker, "shares": h.shares, "value": ev.get((h.ticker, "position_value")),
+                     "gain_pct": ev.get((h.ticker, "position_gain_pct"))} for h in portfolio.holdings]
+        return JSONResponse({
+            "cash": ev.get(("ACCOUNT", "cash")), "total": ev.get(("ACCOUNT", "total_value")), "holdings": holdings,
+            "orders": [o.model_dump(mode="json") for o in acct.order_rows(10)],
+            "watchlist": acct.watchlist_rows(), "alerts": acct.alert_rows()})
+
     # ------------------------------------------------------------ voice calls
     async def call(ws: WebSocket) -> None:
         origin = ws.headers.get("origin")
@@ -218,7 +242,7 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
         memory = UserMemory(store.memory, user.id)
         clock = Clock()
         try:
-            agent = factory(MODES[mode], clock, memory)
+            agent = factory(MODES[mode], clock, memory, (store.broker, user.id))
         except Exception as exc:  # e.g. a missing API key
             log.exception("could not start agent")
             return await fail(f"The agent couldn't start: {exc}")
@@ -281,6 +305,7 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
         Route("/api/memories", need_user(memories), methods=["GET", "POST"]),
         Route("/api/memories/{memory_id}", need_user(forget), methods=["DELETE"]),
         Route("/api/calls", need_user(calls)),
+        Route("/api/account", need_user(account), methods=["GET", "POST"]),
         WebSocketRoute("/ws", call),
         Mount("/static", StaticFiles(directory=FRONTEND / "static"), name="static"),
     ]
@@ -306,9 +331,11 @@ def real_agent_factory() -> AgentFactory:
 
     phrases: dict[str, dict[str, bytes]] = {arm: {} for arm in MODES.values()}
 
-    def make(arm: str, clock: Clock, memory: UserMemory | None) -> Any:
+    def make(arm: str, clock: Clock, memory: UserMemory | None, broker: tuple[BrokerStore, int] | None = None) -> Any:
         return build_agent(arm, providers=providers, clock=clock, oracle=ScriptOracle(), snapshot=snapshot,
-                           market=prices, memory=memory, phrase_cache=phrases[arm])
+                           market=prices, memory=memory, phrase_cache=phrases[arm], broker=broker)
+
+    make.market, make.today = prices, snapshot.snapshot_date  # type: ignore[attr-defined]
 
     async def warm() -> None:  # synthesize the cascade's fixed phrases now, not during the first call
         agent = make(MODES["cascade"], Clock(), None)
@@ -337,7 +364,8 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     load_env()
-    app = create_app(real_agent_factory())
+    factory = real_agent_factory()
+    app = create_app(factory, market=factory.market, today=factory.today)  # type: ignore[attr-defined]
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*", ws_max_size=2**20)
 
 

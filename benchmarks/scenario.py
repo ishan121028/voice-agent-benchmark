@@ -37,6 +37,13 @@ class Expect(BaseModel):
     no_cutoff: bool = False
     keep_talking: bool = False
     stop: bool = False
+    # Tool calls this turn should cause, e.g. "place_order(ticker=NVDA, side=buy, quantity=10)". Scored over the
+    # whole scenario (traces aren't time-aligned for every arm); resolve_company is always allowed.
+    tools: list[str] = Field(default_factory=list)
+    # Feelings the reply's voice may carry, as emotion2vec labels (scored from the recording afterwards).
+    voice: list[str] = Field(default_factory=list)
+    # How the caller feels in this turn ("anxious", "frustrated", "excited", ...); the warmth judge reads it.
+    caller_feels: str | None = None
 
 
 class Turn(BaseModel):

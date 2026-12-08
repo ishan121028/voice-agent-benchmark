@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import statistics
 from collections import defaultdict
@@ -54,8 +56,10 @@ def _find_time(text: str, anchors: list[tuple[int, float]], needle: str) -> floa
 
 
 def _has(text: str, alternatives: str) -> bool:
-    low = _norm(text)
-    return any(_norm(a) in low for a in alternatives.split("|"))
+    """Case-insensitive; "four hundred eighty" also matches "480", since voices may spell numbers out."""
+    from backend.core.llm import spoken_numbers
+    texts = {_norm(text), _norm(spoken_numbers(text))}
+    return any(_norm(a) in t for a in alternatives.split("|") for t in texts)
 
 
 def _active(rec: RunRecord, t0: float, t1: float) -> list[bool]:
@@ -126,14 +130,109 @@ def turn_metrics(rec: RunRecord, idx: int) -> dict[str, Any]:
     return m
 
 
+_POINT = re.compile(r"(\d+) point (\d+)")
+_CENTS = re.compile(r"(\d[\d,]*) dollars? and (\d{1,2}) cents?")
+
+
+_ONES = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+_ORDS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"]
+_TEENS = ["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+_DECADES = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_YEAR = re.compile(r"\b(nineteen|twenty) (" + "|".join([*_DECADES, *_TEENS]) + r")(?:[ -](" + "|".join(_ONES) + r"))?\b",
+                   re.I)
+_ORDINAL = re.compile(r"\b(twenty|thirty)[ -](" + "|".join(_ORDS) + r")\b", re.I)
+
+
+_LONE_ONE = re.compile(r"(\b(?:" + "|".join(_DECADES) + r")[ -])?\bone\b(?=( (?:moment|sec|second|more|thing|of)\b|[?.,!]|$))",
+                       re.I)  # "one moment", "which one?" are not figures; "thirty one", "one dollar" are
+
+
+def _year(m: re.Match[str]) -> str:
+    century = 19 if m.group(1).lower() == "nineteen" else 20
+    tens = {**_DECADES, **{t: 10 + i for i, t in enumerate(_TEENS)}}[m.group(2).lower()]
+    ones = _ONES.index(m.group(3).lower()) + 1 if m.group(3) else 0
+    return str(century * 100 + tens + ones)
+
+
+def _digits(text: str) -> str:
+    """Speech-style numbers to digits: "thirty four point six" -> "34.6", "2 dollars and 65 cents" -> "2.65",
+    "twenty twenty six" -> "2026", "twenty fifth" -> "25th"."""
+    from backend.core.llm import spoken_numbers
+    text = _LONE_ONE.sub(lambda m: m.group(0) if m.group(1) else "a", text)
+    text = _YEAR.sub(_year, text)
+    text = _ORDINAL.sub(lambda m: f"{_DECADES[m.group(1).lower()] + _ORDS.index(m.group(2).lower()) + 1}th", text)
+    text = spoken_numbers(text)
+    text = _POINT.sub(r"\1.\2", text)
+    return _CENTS.sub(lambda m: f"{m.group(1)}.{int(m.group(2)):02d}", text)
+
+
+def _within_rounding(said: str, grounded: set[float]) -> bool:
+    """A spoken figure is grounded if it is some grounded figure rounded or cut to the precision it was said at."""
+    v = float(said)
+    d = len(said.split(".")[1]) if "." in said else 0
+    step = 10 ** -d
+    return any(abs(round(g, d) - v) < step / 10 or abs(math.trunc(g / step) * step - v) < step / 10 for g in grounded)
+
+
 def ungrounded_numbers(rec: RunRecord) -> list[str]:
-    """Numbers the agent said that never appeared in a grounded service response."""
-    grounded: set[str] = set()
+    """Numbers the agent said that are not (a rounding of) a figure in a grounded service response."""
+    grounded: set[float] = set()
     for e in rec.stats.get("events", []):
         if e["kind"] == "response":
-            grounded |= {n.replace(",", "") for n in _NUM.findall(e.get("text", ""))}
+            grounded |= {float(n.replace(",", "")) for n in _NUM.findall(_digits(e.get("text", "")))}
     spoken = "".join(e["text"] if e["kind"] == "live" else " " + e["text"] for e in rec.text_log)
-    return sorted({n.replace(",", "") for n in _NUM.findall(spoken)} - grounded)
+    said = {n.replace(",", "").rstrip(".") for n in _NUM.findall(_digits(spoken))}
+    return sorted(n for n in said if n and not _within_rounding(n, grounded))
+
+
+WRITE_TOOLS = {"place_order", "confirm_order", "cancel_order", "update_watchlist", "set_price_alert"}
+_SPEC = re.compile(r"^\s*(?P<name>\w+)\s*(?:\((?P<args>.*)\))?\s*$")
+
+
+def parse_tool_spec(spec: str) -> tuple[str, dict[str, str]]:
+    m = _SPEC.match(spec)
+    if not m:
+        raise ValueError(f"bad tool spec {spec!r}")
+    args = {}
+    for part in filter(None, (p.strip() for p in (m.group("args") or "").split(","))):
+        k, _, v = part.partition("=")
+        args[k.strip()] = v.strip()
+    return m.group("name"), args
+
+
+def _arg_matches(want: str, got: Any) -> bool:
+    if isinstance(got, list):
+        return sorted(x.strip().lower() for x in want.split("+")) == sorted(str(g).lower() for g in got)
+    try:
+        return abs(float(want) - float(got)) < 1e-6
+    except (TypeError, ValueError):
+        return str(got).lower() == want.lower()
+
+
+def tool_metrics(rec: RunRecord) -> dict[str, Any] | None:
+    """Did the arm call the expected tools with the expected arguments, and nothing it shouldn't have?"""
+    specs = [parse_tool_spec(x) for t in rec.turns for x in t.expect.get("tools", [])]
+    if not specs:
+        return None
+    calls = rec.stats.get("tool_calls", [])
+    ok = [c for c in calls if c["validation"] == "ok"]
+
+    def args_of(c: dict[str, Any]) -> dict[str, Any]:
+        a = c.get("arguments") or {}
+        return json.loads(a) if isinstance(a, str) else a
+
+    matched, missing = 0, []
+    for name, want in specs:
+        if any(c["tool"] == name and all(_arg_matches(v, args_of(c).get(k)) for k, v in want.items()) for c in ok):
+            matched += 1
+        else:
+            missing.append(name + (f"({', '.join(f'{k}={v}' for k, v in want.items())})" if want else ""))
+    expected_names = {n for n, _ in specs} | {"resolve_company"}
+    unexpected_writes = [c["tool"] for c in ok if c["tool"] in WRITE_TOOLS and c["tool"] not in expected_names]
+    return {"expected": len(specs), "matched": matched, "missing": missing,
+            "calls": len(calls), "rejected": sum(1 for c in calls if c["validation"] != "ok"),
+            "unexpected_writes": unexpected_writes,
+            "exact": matched == len(specs) and not unexpected_writes}
 
 
 def run_metrics(rec: RunRecord) -> dict[str, Any]:
@@ -144,6 +243,7 @@ def run_metrics(rec: RunRecord) -> dict[str, Any]:
         "turns": [turn_metrics(rec, i) for i in range(len(rec.turns))],
         "overlap_ms": overlap,
         "ungrounded_numbers": ungrounded_numbers(rec),
+        "tools": tool_metrics(rec),
         "errors": rec.stats.get("errors", []),
     }
 
@@ -185,4 +285,12 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "errors": sum(len(r["errors"]) for r in runs),
             "timeouts": sum(1 for r in runs if r["timed_out"]),
         }
+        tools = [r["tools"] for r in runs if r.get("tools")]
+        if tools:
+            out[arm].update({
+                "tool_recall": f"{sum(t['matched'] for t in tools)}/{sum(t['expected'] for t in tools)}",
+                "tool_exact_scenarios": _rate([t["exact"] for t in tools]),
+                "tool_rejected": sum(t["rejected"] for t in tools),
+                "unexpected_writes": sum(len(t["unexpected_writes"]) for t in tools),
+            })
     return out

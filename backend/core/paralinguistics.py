@@ -12,6 +12,9 @@ We apply the same serialization to a prompted LLM, without fine-tuning: every me
 tags in the history. The tag is stripped before grounding and speech; the voice layer renders STYLE for the
 whole reply, so its emotion is chosen once per turn by the model that wrote the words, rather than guessed per
 sentence.
+
+PRISM (arXiv:2606.12902, see prism.py) adds an expressive intensity to the predicted reply emotion; the tag carries it
+as `intensity=0.0-1.0` and the voice layer checks and renders it.
 """
 
 from __future__ import annotations
@@ -24,22 +27,26 @@ USER_STATES = ("neutral", "happy", "curious", "confused", "frustrated", "anxious
 REPLY_STYLES = ("neutral", "warm", "upbeat", "reassuring", "serious", "apologetic")
 
 PROMPT = f"""Paralinguistics (how things sound):
-- Start every message you write, preambles included, with one tag: <<user=STATE; reply=STYLE>>. The tag is never spoken.
+- Start every message you write, preambles included, with one tag: <<user=STATE; reply=STYLE; intensity=N>>. The tag is never spoken.
 - First judge STATE, how the user feels this turn, from their words, the conversation so far and any system note on how they sounded: one of {", ".join(USER_STATES)}. Worried, nervous or uneasy is anxious; annoyed or impatient with you is frustrated; "quickly" or "short on time" is rushed; a plain request is neutral or curious.
 - Then choose STYLE, how your reply should sound given that state and what you are about to say: one of {", ".join(REPLY_STYLES)}. Use the first rule that fits: you can't give what was asked (missing data, an error) or the user is frustrated with you: apologetic. The user is anxious, confused or sad: reassuring. The news is bad or a risk: serious. The news is good and the user is happy or curious: upbeat. Greetings, thanks and remembered details: warm. Otherwise neutral.
+- Then choose N, how strongly to express STYLE, from 0.0 to 1.0: about 0.2 for routine facts, 0.5 for normal empathy or good news, 0.7 to 0.8 when the user is clearly upset or the news really matters to them (their own holdings, a loss, a mistake of yours). Rushed users get 0.3 or less.
 - Earlier replies show the tags they used; keep the feeling consistent unless the user's state changes."""
 
-_TAG = re.compile(r"^\s*<<\s*user\s*=\s*([a-z]+)\s*;\s*reply\s*=\s*([a-z]+)\s*>>\s*", re.I)
-_MAX_TAG_CHARS = 64
+_TAG = re.compile(r"^\s*<<\s*user\s*=\s*([a-z]+)\s*;\s*reply\s*=\s*([a-z]+)\s*"
+                  r"(?:;\s*intensity\s*=\s*([0-9]*\.?[0-9]+)\s*)?>>\s*", re.I)
+_MAX_TAG_CHARS = 80
 
 
 @dataclass(frozen=True)
 class Attributes:
     user: str
     reply: str
+    intensity: float | None = None  # PRISM's expressive intensity lambda, 0-1
 
     def tag(self) -> str:
-        return f"<<user={self.user}; reply={self.reply}>>"
+        lam = "" if self.intensity is None else f"; intensity={self.intensity:.1f}"
+        return f"<<user={self.user}; reply={self.reply}{lam}>>"
 
 
 def parse(text: str | None) -> tuple[Attributes | None, str | None]:
@@ -48,7 +55,8 @@ def parse(text: str | None) -> tuple[Attributes | None, str | None]:
     if not m:
         return None, text
     user, reply = m.group(1).lower(), m.group(2).lower()
-    return (Attributes(user if user in USER_STATES else "neutral", reply if reply in REPLY_STYLES else "neutral"),
+    lam = None if m.group(3) is None else max(0.0, min(1.0, float(m.group(3))))
+    return (Attributes(user if user in USER_STATES else "neutral", reply if reply in REPLY_STYLES else "neutral", lam),
             text[m.end():])  # type: ignore[index]
 
 
@@ -93,9 +101,10 @@ class TagStripper:
 
 
 _STATE_CUES = (
-    ("frustrated", "frustrated"), ("angry", "frustrated"), ("anxious", "anxious"), ("fearful", "anxious"),
-    ("sad", "sad"), ("hesitant", "confused"), ("interrupting", "rushed"), ("speaking fast", "rushed"),
-    ("happy", "happy"),
+    ("frustrated", "frustrated"), ("annoyed", "frustrated"), ("angry", "frustrated"), ("anxious", "anxious"),
+    ("worried", "anxious"), ("fearful", "anxious"), ("sad", "sad"), (" low", "sad"), ("hesitant", "confused"),
+    ("unsure", "confused"), ("interrupt", "rushed"), ("speaking fast", "rushed"), ("in a hurry", "rushed"),
+    ("happy", "happy"), ("upbeat", "happy"),
 )
 _BAD = re.compile(r"\b(down|fell|lower|decline|loss|risk|couldn't|can't|don't have|isn't available|unavailable|sorry)\b",
                   re.I)
@@ -125,4 +134,9 @@ def rule_attributes(user_text: str, voice_cues: str | None, reply: str) -> Attri
         style = "warm"
     else:
         style = "neutral"
-    return Attributes(user, style)
+    intensity = {"neutral": 0.2, "warm": 0.4, "upbeat": 0.5, "serious": 0.5, "reassuring": 0.6, "apologetic": 0.6}[style]
+    if user in ("frustrated", "anxious", "sad") and style in ("reassuring", "apologetic"):
+        intensity = 0.7
+    if user == "rushed":
+        intensity = min(intensity, 0.3)
+    return Attributes(user, style, intensity)

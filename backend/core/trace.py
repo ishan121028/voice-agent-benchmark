@@ -44,3 +44,19 @@ class Tracer:
 
     def of_type(self, type_: str) -> list[dict[str, Any]]:
         return [e for e in self.events if e["type"] == type_]
+
+
+def tool_calls(events: list[dict]) -> list[dict]:
+    """Validated tool proposals from a trace, deduplicated: a speculative run that repeats the same call on the
+    same arguments counts once."""
+    out, seen = [], set()
+    for ev in events:
+        if ev.get("type") != "tool_proposal":
+            continue
+        args = ev.get("arguments")
+        key = (ev.get("tool"), json.dumps(args, sort_keys=True) if not isinstance(args, str) else args,
+               ev.get("validation"))
+        if key not in seen:
+            seen.add(key)
+            out.append({"tool": ev.get("tool"), "arguments": args, "validation": ev.get("validation")})
+    return out

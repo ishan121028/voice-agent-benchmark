@@ -1,0 +1,8 @@
+{
+  "id": "valuation",
+  "description": "Valuation from price and filings: price-to-earnings, with the share price it rests on.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Is Nvidia expensive right now?"}],
+     "expect": {"mentions": ["NVIDIA|Nvidia", "30.7|earnings"], "tools": ["get_valuation(ticker=NVDA)"]}}
+  ]
+}

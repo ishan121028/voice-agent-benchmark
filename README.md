@@ -1,6 +1,6 @@
 # Voice Agent Benchmark
 
-A voice agent for **company research over voice**: a streaming, full-duplex cascade (STT → text LLM → TTS) in front of a traceable LangGraph backend that validates every tool call and refuses answers not grounded in fetched evidence. See [PLAN.md](PLAN.md).
+A **personal stock agent you talk to**: research from SEC filings and daily prices, a practice (paper-money) brokerage account, a watchlist, price alerts and memory. It runs as a streaming, near-full-duplex cascade (STT → text LLM → TTS) in front of a traceable LangGraph backend that validates every tool call, asks before any trade, and refuses answers not grounded in fetched evidence. Its empathetic delivery follows PRISM (arXiv 2606.12902, June 2026). See [PLAN.md](PLAN.md).
 
 Inference allowlist: Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropic.
 
@@ -10,7 +10,8 @@ Inference allowlist: Baseten, Modal, AWS, OpenAI, Cartesia, ElevenLabs, Anthropi
 |---|---|
 | 1. Text first: research flow, frozen evidence, typed tools, citations, traces | ✅ runs offline |
 | 2–3. Voice: baseline cascade, enhanced cascade, GPT-Live arm | ✅ built; tested offline and against mock servers |
-| 4. Benchmark | ✅ offline harness; one full live pass done (see [Live results](#live-results)); 3-rep run blocked on Cartesia credits |
+| 4. Benchmark | ✅ offline harness; live passes done (see [Live results](#live-results)) |
+| 5. Personal stock agent: paper trading, watchlist, alerts, memory, PRISM delivery; tool-accuracy and emotion comparison vs GPT-Live | ✅ (see [Stock agent: cascade vs GPT-Live](#stock-agent-cascade-vs-gpt-live)) |
 
 ## Quick start (no API keys needed)
 
@@ -35,6 +36,9 @@ All arms call the same grounded `ResearchService`, so differences come from the 
 | `baseline` | energy VAD; 800 ms silence ends the turn; any 200 ms of speech stops playback | one streamed TTS request per reply |
 | `enhanced` | ideas from [docs/research-cascade-naturalness.md](docs/research-cascade-naturalness.md) (listed below) | sentence-streamed TTS with per-sentence prosody |
 | `gpt_live` | GPT-Live's native full-duplex model (`gpt-live-1.1`, client delegation) | GPT-Live voice; research results are passed back with `session.commentary.append` |
+| `gpt_live_tools` | GPT-Live full duplex, with its own **native Responses delegation**: the backend model (gpt-4.1-mini, same as the cascade) calls our 20 tools as function calls | GPT-Live voice; it speaks the backend's text in its own words |
+
+`gpt_live_tools` is what the founder app's **Live** mode uses. It runs the same tools, validation and paper account as the cascade, but without the per-sentence grounding gate: GPT-Live's voice paraphrases the backend's text, so it cannot be gated sentence by sentence.
 
 Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 
@@ -50,6 +54,12 @@ Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 - **Smart Turn** (optional, `--turn smart`): Pipecat's Smart Turn v3.2 audio model (about 7 ms on CPU) is *fused* with the text rule. Text that sounds unfinished always waits; otherwise the audio must reach P(done) ≥ 0.15. On its own it was unreliable on our test speech, so it only vetoes.
 - **emotion2vec** (optional, `--emotion emotion2vec`): emotion2vec+ base classifies the turn audio (about 45 ms on CPU). It runs while STT finishes, and confident angry, sad or happy labels are added to the voice cues.
 - **Emotion from the model that writes the words** (after ParalinGPT, Lin et al., ICASSP 2024, [arXiv:2312.15316](https://arxiv.org/abs/2312.15316)): every LLM message starts with a serialized tag `<<user=STATE; reply=STYLE>>`. The model first judges how the user feels (from their words, the history and the voice cues), then picks how its reply should sound, then writes the reply. Earlier turns keep their tags in the history. The tag is stripped before grounding and speech, and TTS speaks the whole reply in that one style (`backend/core/paralinguistics.py`). This replaced per-sentence emotion guesses, which made one answer swing between moods. The paper fine-tunes one model on all three tasks; we prompt instead.
+- **PRISM empathetic delivery** (Zhang et al., "PRISM: Prosody-Integrated Multi-Agent Reasoning Framework for Empathetic Spoken Dialogue", [arXiv:2606.12902](https://arxiv.org/abs/2606.12902), June 2026; `backend/core/prism.py`). The four PRISM roles, adapted for live calls:
+  - *Perceiver*: a structured state from the caller's audio: the emotion2vec label and confidence, speaking rate, pause ratio, loudness and its spread, filler rate, and the paper's certainty score (0.55 rate + 0.25 fluency + 0.20 no-fillers).
+  - *Manager, prosody to language*: the numbers become labels, and the labels become one sentence the LLM reads ("They sound unsure: slow, with long pauses and fillers."). The paper's extra LLM rewrite is replaced by a template to save a model call.
+  - *Responder*: the reasoning LLM predicts the reply's emotion and its intensity in the tag `<<user=…; reply=…; intensity=0.0-1.0>>`.
+  - *Manager, verification*: a rule check that the reply fits the caller, fixed in place because the reply is already streaming. For example, it is never upbeat to an anxious caller, and stays brief and low-key for a rushed one.
+  - *Vocalizer*: base speed and expressiveness come from (emotion, intensity), then are refined by the caller's state (unsure → slower and more patient; strong negative emotion → warmer). Text is shaped too (no exclamation marks in calm styles). gpt-4o-mini-tts has no StyleTTS2 knobs, so the decision is rendered as speed plus a spoken-style instruction.
 - **Agent backchannels**: "mm-hmm" during long user turns.
 - **History truncation**: after an interruption, the assistant's history keeps only the words actually heard.
 
@@ -57,12 +67,15 @@ Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must 
 
 ### Scenarios and metrics
 
-Nine scripted conversations live in `benchmarks/scenarios/`: simple question, pause mid-turn, backchannel during the answer, correction interrupt, clarification, missing data, echo robustness, a two-company comparison (multi-tool) and a share-price question. Each run streams user audio in 20 ms frames, records both channels, and scores:
+Seventeen scripted conversations live in `benchmarks/scenarios/`. Nine test conversation mechanics: simple question, pause mid-turn, backchannel during the answer, correction interrupt, clarification, missing data, echo robustness, a two-company comparison (multi-tool) and a share-price question. Eight test the stock agent's tools and emotional fit: buy then confirm, decline an order, an anxious portfolio check, a watchlist, a price alert, valuation, an excited "what moved today?", and a frustrated sell of shares the caller doesn't own. Each run streams user audio in 20 ms frames, records both channels, and scores:
 
 - first-audio and answer latency;
 - content correctness, with forbidden words checked;
 - cut-offs, false interrupts, stop latency and overlap;
-- ungrounded numbers, i.e. figures spoken that the backend never produced.
+- ungrounded numbers, i.e. figures spoken that the backend never produced;
+- **tool-call accuracy** (`expect.tools`, such as `place_order(ticker=NVDA, side=buy, quantity=10)`): recall of expected calls with matching arguments, scenarios where every expected call was exact, calls the validator rejected, and **unexpected writes** (any order, cancel, watchlist or alert change the script didn't ask for, e.g. confirming an order the caller declined).
+
+`uv run python -m benchmarks.feel results/NAME [--judge]` scores emotional fit on saved runs: emotion2vec on the agent's own voice (is it an allowed emotion for that moment, e.g. not "happy" to an anxious caller), and, with `--judge`, a gpt-4.1-mini rating from 1 to 5 of whether the reply acknowledged how the caller felt, fit their mood, and sounded human (about $0.01 per run).
 
 Offline (`--mode fake`, the default) uses fake STT, TTS and LLM providers on a **virtual clock**, so runs are fast and bit-for-bit reproducible. The GPT-Live arm uses a simulator in this mode, so its offline numbers say nothing about GPT-Live itself.
 
@@ -114,13 +127,61 @@ Second full live pass on 2026-12-08: 9 scenarios × 3 arms × 1 rep, with OpenAI
 - **Turn-taking:** the enhanced cascade was the only arm that neither cut the user off nor stopped for "mm-hmm".
 - The first pass (7 scenarios, Cartesia TTS, before streaming) had first audio of 10980 / 1840 / 2120 ms.
 
+### Stock agent: cascade vs GPT-Live
+
+Run on 2026-12-09: all 17 scenarios × {`enhanced` cascade, `gpt_live_tools`} × 1 rep, with the same 20 tools on both sides, OpenAI TTS, Smart Turn and emotion2vec. Results are in `results/live7_tools` ($0.84). After the fixes listed below, the affected scenarios were re-run live: `results/live7b_tools` (both arms, $0.31), `live7c_tools` and `live7d_feel` (cascade only, $0.06). One repetition, so treat these as indicative.
+
+| Metric | Cascade (enhanced) | GPT-Live with tools |
+|---|---|---|
+| First audio p50 / p95 (ms) | **1210** / 2127 | 1670 / 2317 |
+| Answer p50 (ms) | 13360 | 12954 |
+| Expected tool calls made (recall) | **11/11** | 10/11 |
+| Scenarios with exactly the right tool calls | **8/8** | 7/8 |
+| Rejected calls / unexpected writes (orders, alerts) | 0 / 0 | 0 / 0 |
+| Numbers not traceable to a tool result | 1 (the user's own "fifty") | 1 ("150 57") |
+| Content OK: first pass, then the re-run of affected scenarios | 16/22, then 7/9; both misses fixed and re-verified | 19/22, then 9/9 |
+| Stop latency p50 after a real interruption (ms) | 860 | **560** |
+| Mean talk-over (ms) | **116** | 302 |
+| Cut user off / stopped for "mm-hmm" | 0/1 / 0/1 | 0/1 / 0/1 |
+
+Emotion (`benchmarks.feel`): on the anxious, excited and frustrated turns, a gpt-4.1-mini judge rates the reply from 1 to 5. The judge sees only the caller's words and feeling, and never which arm made the reply. emotion2vec also checks that the agent's voice fit the caller (no cheerful voice for a worried caller).
+
+| | Acknowledges the feeling | Fitting tone | Sounds human | Voice fit |
+|---|---|---|---|---|
+| Cascade, first pass | 2 | 3 | 3 | 3/3 |
+| Cascade, after the affect-first opener | 3.7 | 3.7 | 3.7 | 3/3 |
+| GPT-Live | 4 | 4 | 4 | 3/3 |
+
+What the runs showed, and what was fixed:
+
+- **Tools.**
+  - Both arms are accurate.
+  - GPT-Live once checked the portfolio instead of placing the sell it was asked for. That was reasonable, but it is not what was asked.
+  - `gpt_live_tools` has no grounding gate. Its voice paraphrases the backend's text, which the cascade never does.
+- **Ungrounded numbers were mostly a scoring artifact.** The first count was 26 for GPT-Live, because it says "thirty four point six" and "January twenty fifth, twenty twenty six".
+  - The metric now converts spoken figures, cents, years and ordinals back to digits.
+  - A rounding of a grounded figure now counts as grounded.
+  - Pronoun "one" ("one moment", "which one?") is no longer read as a number.
+  - Both arms are near zero.
+- **Real cascade bugs, fixed and re-verified live.**
+  - An order turn whose draft failed the citation check fell back to a research answer. It now falls back to the order readback, through `account_fallback` in `workflow.py`.
+  - After "no" to an order, the cascade said "cancelled" without calling `cancel_order`.
+  - Speech recognition heard "Class A" as "Vlasé". The transcription session now gets a short vocabulary prompt (`OPENAI_STT_PROMPT`).
+  - The fast opener said "Selling fifty shares of Microsoft." before the broker had checked. The opener verifier now rejects spelled-out numbers and claimed trades.
+- **Emotion.**
+  - GPT-Live opens with "I hear you." or "Yeah, pretty wild." The cascade opened with a bare "Okay.".
+  - Following PRISM's affect-first delivery, the cascade now plays a pre-synthesized opener that matches the feeling the caller states: "I hear you." in a calm voice, or "Oh, wow." It is not used twice in a row.
+  - The fast prefix model then meets the feeling ("Let's take a calm look.").
+  - This adds no latency. The gap to GPT-Live narrowed from about 1.5 points to about 0.3.
+- **Harness.** The "yes" / "no" / "Class A" follow-ups were sometimes sent before the agent finished its readback, because of a 20 s trigger timeout. They now wait up to 45 s. Content checks also accept spelled-out numbers.
+
 ## The founder app (sign-in, memory, Cascade vs Live)
 
 ```bash
 uv run python -m backend.app      # then open http://127.0.0.1:8080
 ```
 
-A small website for using the agent day to day. Sign in, choose **Cascade** (the enhanced arm) or **Live** (GPT-Live), and talk.
+A small website for using the agent day to day. Sign in, choose **Cascade** (the enhanced arm with PRISM delivery) or **Live** (GPT-Live with native tools), and talk. The page shows your practice portfolio, orders, watchlist and alerts, updated during the call, and short use cases in plain language.
 
 - **Accounts:** the first account needs no invite. After that, sign-up needs `INVITE_CODE`. Passwords are stored as scrypt hashes, and repeated failed sign-ins are slowed down.
 - **Memory:** say "Remember I own AMD" during a call, or add notes on the page. The agent reads them at the start of every call (both modes) and can update them with `remember` and `forget` tools. Companies discussed are saved when a call ends. Memory is context only, never evidence: figures still come from SEC data or prices with citations.
@@ -146,7 +207,7 @@ Choose an arm, press **Start call**, wait for "speak now", and talk. The page st
 
 `RESOLVE_COMPANY → FETCH_EVIDENCE → SYNTHESIZE → RESPOND`, in `backend/core/`:
 
-- `evidence.py`, `tools.py`, `market.py`: frozen SEC EDGAR snapshot (`evals/fixtures/evidence/sec_snapshot.json`), daily share prices, staleness flags, and injectable delay or failures. The agent has seven typed tools:
+- `evidence.py`, `tools.py`, `market.py`, `broker.py`: frozen SEC EDGAR snapshot (`evals/fixtures/evidence/sec_snapshot.json`), daily share prices, a paper brokerage account, staleness flags, and injectable delay or failures. The agent has twenty typed tools. Research:
 
   | Tool | What it returns |
   |---|---|
@@ -157,7 +218,22 @@ Choose an arm, press **Start call**, wait for "speak now", and talk. The page st
   | `explain_metric` | plain definition of a financial term |
   | `get_quote` | latest daily close, change, volume, day range, 52-week range |
   | `get_price_history` | return, high, low and average volume over the last N trading days |
+  | `get_valuation` | P/E, price-to-sales and market value from the latest close and SEC figures |
+  | `get_market_movers` | biggest gainers and losers among covered companies on the latest day |
 
+  Personal account (pretend money, $100,000 to start; `backend/core/broker.py`, one SQLite account per user):
+
+  | Tool | What it does |
+  |---|---|
+  | `get_portfolio` | cash, holdings, value and gain per holding |
+  | `place_order` | market or limit buy/sell; **only drafts it** and returns "Shall I place it?" |
+  | `confirm_order` / `cancel_order` | place a drafted order after the caller says yes, or cancel a draft or open limit order |
+  | `list_orders` | recent orders and their status |
+  | `get_watchlist` / `update_watchlist` | see, add or remove watched companies |
+  | `set_price_alert` / `list_alerts` | "tell me if Nvidia drops below 140" |
+  | `remember` / `forget` | update what the agent knows about the caller |
+
+  The broker refuses an unconfirmed order, a sell of shares you don't hold, or a buy beyond your cash, and explains why in plain words. Market orders fill at the latest close; limit orders fill when the price allows.
   Every figure a tool returns is an evidence record, so prices and calculated ratios go through the same grounding check as filings.
 - `policy.py`: the workflow validates every LLM tool proposal before anything runs: known tool, valid JSON and schema, every ticker resolved first, `calculate` only on retrieved evidence with matching units and no division by zero, and at most six calls per turn.
 - `jobs.py`: server-issued request IDs per revision, retries reuse the ID, duplicate events run once, independent requests are never deduped, and a pivot cancels old jobs and suppresses late results.

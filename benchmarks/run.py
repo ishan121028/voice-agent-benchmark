@@ -16,12 +16,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from backend.core.broker import BrokerStore
 from backend.core.evidence import Snapshot
+from backend.core.memory import connect
 from backend.voice.clock import Clock, VirtualClock
 from backend.voice.stt import ScriptOracle
 
 from . import report
 from .env import load_env
+
 from .arms import ARMS, FakeTimings, build_agent
 from .cost import Prices, Providers, estimate, run_cost
 from .harness import run_scenario
@@ -89,7 +92,7 @@ async def run_all(*, arms: list[str], scenarios: list[Scenario], reps: int, prov
                             raise BudgetExceeded(f"spent ${spent:.4f} >= --max-usd {max_usd}; stopping")
                         clock, oracle = (VirtualClock() if speed == 0 else Clock(speed)), ScriptOracle()
                         agent = build_agent(arm, providers=providers, clock=clock, oracle=oracle, snapshot=snapshot,
-                                            timings=timings,
+                                            timings=timings, broker=(BrokerStore(connect(":memory:")), 1),
                                             trace_path=str(out_dir / "traces" / f"{arm}_{scn.id}_{rep}.jsonl"))
                         t0 = time.monotonic()
                         try:
@@ -187,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     if paid and speed != 1.0:
         print("real providers run in real time; --speed must be 1", file=sys.stderr)
         return 2
-    hears_audio = providers.stt == "openai" or (providers.live == "openai" and "gpt_live" in arms)
+    hears_audio = providers.stt == "openai" or (providers.live == "openai" and any(a.startswith("gpt_live") for a in arms))
     audio = args.audio or ("say" if hears_audio else "synthetic")
     if hears_audio and audio == "synthetic":
         print("real STT/GPT-Live cannot transcribe the synthetic tone; use --audio say", file=sys.stderr)

@@ -1,0 +1,10 @@
+{
+  "id": "price_alert",
+  "description": "Price alert with a direction and a spoken price.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "Let me know if Nvidia drops below one hundred forty dollars."}],
+     "expect": {"mentions": ["NVIDIA|Nvidia", "140"],
+                "tools": ["set_price_alert(ticker=NVDA, direction=below, price=140)"]}}
+  ]
+}

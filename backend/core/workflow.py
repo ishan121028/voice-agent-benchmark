@@ -14,7 +14,8 @@ from typing import Any, Callable, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from .answers import compose_comparison, compose_from_evidence, pick_comparable
+from .answers import (compose_alerts, compose_comparison, compose_from_evidence, compose_movers, compose_order,
+                      compose_orders, compose_portfolio, compose_valuation, compose_watchlist, pick_comparable)
 from .evidence import Evidence
 from .grounding import CITATION, SentenceGate, check_answer
 from .jobs import JobFailedError, JobManager
@@ -52,6 +53,19 @@ class ResearchState(TypedDict, total=False):
     attributes: dict[str, str] | None  # serialized paralinguistic prediction for this turn: {user, reply}
 
 
+ACCOUNT_COMPOSERS: dict[str, Callable[[dict, str], str]] = {
+    "place_order": lambda r, n: compose_order(r, n),
+    "confirm_order": lambda r, n: compose_order(r, n),
+    "cancel_order": lambda r, n: compose_order(r, n),
+    "list_orders": lambda r, n: compose_orders(r),
+    "get_portfolio": lambda r, n: compose_portfolio(r),
+    "get_watchlist": lambda r, n: compose_watchlist(r),
+    "update_watchlist": lambda r, n: compose_watchlist(r),
+    "set_price_alert": lambda r, n: compose_alerts(r, n),
+    "get_valuation": lambda r, n: compose_valuation(n, r),
+    "get_market_movers": lambda r, n: compose_movers(r),
+}
+
 @dataclass
 class WorkflowDeps:
     llm: ReasoningLLM
@@ -65,6 +79,7 @@ class WorkflowDeps:
     # ParalinGPT-style tags: the model predicts the user's state and its reply style before each message.
     paralinguistic: bool = False
     memory_prompt: Callable[[], str | None] | None = None  # long-term memory about the user, recalled every turn
+    on_turn_start: Callable[[str], None] | None = None  # e.g. the paper account tracks turns to own order confirmation
 
 
 def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
@@ -81,6 +96,8 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
 
     def start_turn(state: ResearchState) -> dict[str, Any]:
         emit(state, "turn_started", user_text=state["user_text"])
+        if deps.on_turn_start is not None:
+            deps.on_turn_start(state["user_text"])
         history = [*state.get("history", []), {"role": "user", "content": state["user_text"], "revision": state["revision"]}]
         return {
             "history": history, "scratch": [], "llm_calls": 0, "tool_calls": 0, "answer_attempts": 0,
@@ -128,7 +145,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         def on_attributes(attrs: paralinguistics.Attributes) -> None:
             seen.append(attrs)
             deps.on_event("tone", {"session_id": state["session_id"], "revision": state["revision"],
-                                   "user": attrs.user, "reply": attrs.reply})
+                                   "user": attrs.user, "reply": attrs.reply, "intensity": attrs.intensity})
 
         gate = None
         if deps.stream:
@@ -168,7 +185,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             ]
         update: dict[str, Any] = {"scratch": [*state["scratch"], assistant], "llm_calls": state["llm_calls"] + 1}
         if attrs is not None:
-            update["attributes"] = {"user": attrs.user, "reply": attrs.reply}
+            update["attributes"] = {"user": attrs.user, "reply": attrs.reply, "intensity": attrs.intensity}
             emit(state, "paralinguistics", user=attrs.user, reply=attrs.reply)
         if gate is not None:
             if resp.tool_calls:
@@ -268,8 +285,35 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                     "\"It closed at $150.57 on December 3, 2026 [NVDA-close-D-2026-12-03].\""}
         return Command(goto="reason", update={"answer_attempts": attempts, "scratch": [*state["scratch"], feedback]})
 
+    def account_fallback(state: ResearchState) -> tuple[str, dict[str, Evidence]] | None:
+        """A grounded template reply for the turn's latest trading, account or market tool, if it was one."""
+        company = state.get("company")
+        for m in reversed(state["scratch"]):
+            if m.get("role") != "tool":
+                continue
+            result = json.loads(m["content"])
+            tool = result.get("tool")
+            if tool == "resolve_company":
+                continue
+            if tool not in ACCOUNT_COMPOSERS or "error" in result:
+                return None
+            ticker = (result.get("order") or {}).get("ticker") or result.get("ticker")
+            name = (state["resolved"].get(ticker, {}).get("name") if ticker else None) or (
+                company["name"] if company else ticker or "that company")
+            text = ACCOUNT_COMPOSERS[tool](result, name)
+            known = {e.id: e for e in (Evidence.model_validate(x) for x in result.get("evidence", []))}
+            return text, known
+        return None
+
     def fallback(state: ResearchState) -> dict[str, Any]:
         company = state.get("company")
+        account = account_fallback(state)
+        if account is not None:
+            text, known = account
+            report = check_answer(text, known)
+            emit(state, "fallback_used", grounded=report.ok)
+            return {"response": {"text": text, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids,
+                                 "source": "fallback"}}
         this_turn = list(dict.fromkeys(e["id"] for m in state["scratch"] if m.get("role") == "tool"
                                        for e in json.loads(m["content"]).get("evidence", [])))
         turn_ev = [Evidence.model_validate(state["evidence"][i]) for i in this_turn if i in state["evidence"]]

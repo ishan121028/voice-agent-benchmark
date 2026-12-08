@@ -29,6 +29,8 @@ class Style:
     volume: float | None = None  # 0.5-2.0
     tone: str | None = None  # free-text delivery note for instruction-following TTS (OpenAI), e.g. "calm, reassuring"
     feeling: str | None = None  # the reply's predicted style for the whole turn (paralinguistics.REPLY_STYLES)
+    intensity: float | None = None  # PRISM's expressive intensity for `feeling`, 0-1 (backend/core/prism.py)
+    patient: bool = False  # PRISM vocalizer: slower, with short pauses, for a halting or unsure caller
 
     def generation_config(self) -> dict[str, Any]:
         emotion = _CARTESIA_FEELING.get(self.feeling or "", self.emotion)
@@ -240,7 +242,13 @@ class OpenAITTS:
         if style and style.speed is not None:
             parts.append("Pace: a touch quicker." if style.speed > 1.05 else
                          "Pace: a touch slower." if style.speed < 0.95 else "")
-        if style and style.feeling:
+        if style and style.feeling and style.intensity is not None:
+            # PRISM vocalizer: the checked emotion and intensity, refined by the caller's state.
+            from backend.core.prism import Delivery, describe_delivery
+
+            parts.append(describe_delivery(Delivery(style.feeling, style.intensity, style.speed or 1.0,
+                                                    style.patient, "")))
+        elif style and style.feeling:
             # The predicted reply style already accounts for how the caller sounded; one note, no mixed signals.
             parts.append(cls.FEELING_NOTES.get(style.feeling, ""))
         else:

@@ -11,14 +11,16 @@ from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, Field
 
-from .answers import (FUNDAMENTALS, compose_comparison, compose_history, compose_quote, compose_summary,
-                      pick_comparable)
+from .answers import (FUNDAMENTALS, compose_alerts, compose_comparison, compose_history, compose_movers,
+                      compose_order, compose_orders, compose_portfolio, compose_quote, compose_summary, compose_valuation,
+                      compose_watchlist, pick_comparable)
+from .broker import is_affirmative
 from . import paralinguistics
 from .evidence import Evidence
 
 VALIDATOR_PREFIX = "[validator]"
 
-SYSTEM_PROMPT = """You are a voice research assistant for US-listed public companies. Your words are spoken aloud.
+SYSTEM_PROMPT = """You are the user's personal stock assistant: research on US-listed companies from SEC filings and daily prices, plus their paper-trading account (pretend money). Your words are spoken aloud.
 
 Tools:
 - resolve_company: turn a spoken name into a ticker. Call it once per company before any tool that takes a ticker. If the result is ambiguous or not found, ask one short clarifying question and stop.
@@ -28,7 +30,21 @@ Tools:
 - explain_metric: plain definition of a financial term.
 - get_quote: latest daily close, change from the previous close, volume, day range and 52-week range.
 - get_price_history: share-price return, high, low and average volume over the last N trading days (week 5, month 21, three months 63, year 252).
+- get_valuation: price-to-earnings ratio from the latest close and annual EPS.
+- get_market_movers: the day's biggest gainers and losers among covered companies.
+- get_portfolio: the user's paper account (cash, holdings, values, gains). Use for "my portfolio", "how am I doing", "my shares".
+- place_order: propose a paper buy or sell (market, or limit if they name a price). It does not trade.
+- confirm_order: execute the pending order, only when the user's latest message says yes to it.
+- cancel_order, list_orders: cancel or review paper orders.
+- get_watchlist, update_watchlist: the user's watchlist.
+- set_price_alert, list_alerts: alerts when a close goes above or below a price.
 Call independent tools in parallel when you can.
+
+Paper trading:
+- It is pretend money; say so the first time an order comes up in a call.
+- For a buy or sell request, call place_order, then read back side, shares, company and estimated cost with citations and ask "Shall I place it?". Never call confirm_order in that same turn.
+- When the user then says yes, call confirm_order and confirm what filled. If they say no, call cancel_order before replying (saying it is cancelled is not enough); if they hesitate, ask again. Relay any refusal from the tools plainly.
+- Never say order numbers. Placing an order the user asked for is not advice; still never recommend trades yourself.
 
 Speaking style:
 - On your first tool call of a turn, put one short spoken preamble (at most eight words) in the same message, in plain words about what the user asked, e.g. "Sure, pulling up Nvidia's numbers." Later tool calls in the same turn get no text. Never mention tickers, tools or lookups, never ask for confirmation in a preamble, and vary the wording; never say "one moment", "please hold" or "great question". No figures in the preamble, and don't repeat it in the answer.
@@ -39,7 +55,7 @@ Speaking style:
 Answer in at most 90 words of plain, conversational sentences. No lists, markdown or symbols other than $ and %.
 
 Grounding rules:
-- Every sentence that contains a figure or a date must end with the exact evidence ID(s) in square brackets, e.g. "Revenue was $215.9 billion [NVDA-revenue-A-2026-01-25]." or "It closed at $150.57, down 0.8% [NVDA-close-D-2026-12-03, NVDA-change_pct-D-2026-12-03]." This applies to share prices and calculated figures too.
+- Every sentence that contains a figure or a date must end with the exact evidence ID(s) in square brackets, e.g. "Revenue was $215.9 billion [NVDA-revenue-A-2026-01-25]." or "It closed at $150.57, down 0.8% [NVDA-close-D-2026-12-03, NVDA-change_pct-D-2026-12-03]." This applies to share prices, calculated figures, and paper-account figures (order prices, limits, totals, cash) too. The brackets go in the same sentence as the figure, never in a later one.
 - Only state figures and dates that appear in the evidence. Round money to one decimal place in billions or millions and share prices to cents. Write dates like "January 25, 2026". Spell out other counts in words.
 - If evidence is stale or missing, say so plainly. Never estimate or fill in numbers. Prices are daily closes, not live intraday quotes.
 - A filings overview excludes share price and valuation: end it by saying so and offer to check the latest price.
@@ -136,6 +152,68 @@ def _names(text: str) -> list[str]:
     return [p.strip() for p in SPLIT.split(stripped) if p and p.strip()][:4]
 
 
+_NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                 "eight": 8, "nine": 9, "ten": 10, "twenty": 20, "fifty": 50, "hundred": 100, "a hundred": 100}
+ORDER = re.compile(r"\b(?P<side>buy|sell)\s+(?P<qty>\d+(?:\.\d+)?|a hundred|[a-z]+)\s+(?:more\s+)?(?:shares?\s+)?(?:of\s+)?"
+                   r"(?P<name>[A-Za-z][A-Za-z .&-]*?)(?:\s+(?:at|(?:at|with) a limit(?: price)? of|limit(?: of)?)\s+\$?"
+                   r"(?P<limit>\d+(?:\.\d+)?)(?:\s*dollars?)?)?\s*(?:shares?)?\s*(?:please)?[.?!]*$", re.I)
+ASKED_TO_PLACE = "Shall I place it?"
+DECLINE = re.compile(r"^\W*(?:no|nope|nah|don'?t|do not|wait|hold on|stop|never ?mind|cancel|not now)\b", re.I)
+ORDERS = re.compile(r"\b(?:my|open|pending|recent) orders\b|\borders? (?:status|history)\b", re.I)
+CANCEL = re.compile(r"\bcancel\b.*\border\b|\bcancel (?:it|that)\b", re.I)
+PORTFOLIO = re.compile(r"\b(?:portfolio|my (?:holdings|positions|account|shares|stocks)|how am i doing|my cash)\b", re.I)
+WATCH_EDIT = re.compile(r"\b(?P<verb>add|put|remove|take|drop)\s+(?P<name>.+?)\s+(?:to|on|onto|off|from)\s+my\s+"
+                        r"watch ?list\b", re.I)
+WATCHLIST = re.compile(r"\bwatch ?list\b", re.I)
+ALERT = re.compile(r"\b(?:(?:alert|tell|notify|ping) me|let me know) (?:if|when) (?P<name>.+?) (?:goes|gets|closes|is|trades|drops|"
+                   r"falls|rises)\s+(?P<dir>above|below|over|under) \$?(?P<price>\d+(?:\.\d+)?)", re.I)
+VALUATION = re.compile(r"\b(?:valuation|valued|p/?e|price[- ]to[- ]earnings|expensive|cheap)\b", re.I)
+MOVERS = re.compile(r"\b(?:movers|biggest (?:gainers?|losers?|movers?)|top (?:gainers?|losers?)|what moved)\b", re.I)
+
+
+_UNITS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                                     "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+_TENS = {w: 10 * i for i, w in enumerate("_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()) if i > 1}
+_NUM_WORD = "|".join(sorted([*_UNITS, *_TENS], key=len, reverse=True))
+_NUM_TOKEN = rf"(?:(?:hundred|thousand)(?:\s+and(?=\s+(?:{_NUM_WORD})\b))?|{_NUM_WORD})"
+_SPOKEN_NUMBER = re.compile(rf"\b(?:a (?=hundred|thousand))?{_NUM_TOKEN}(?:[- ]{_NUM_TOKEN})*\b", re.I)
+
+
+def _words_to_number(words: str) -> int | None:
+    total, current = 0, 0
+    for w in re.split(r"[- ]+", words.lower().strip()):
+        if w in ("and", ""):
+            continue
+        if w == "a":
+            current = 1
+        elif w in _UNITS:
+            current += _UNITS[w]
+        elif w in _TENS:
+            current += _TENS[w]
+        elif w == "hundred":
+            current = max(current, 1) * 100
+        elif w == "thousand":
+            total, current = total + max(current, 1) * 1000, 0
+        else:
+            return None
+    return total + current
+
+
+def spoken_numbers(text: str) -> str:
+    """'four hundred eighty dollars' -> '480 dollars', as speech-to-text often leaves prices spelled out."""
+    def sub(m: re.Match[str]) -> str:
+        n = _words_to_number(m.group(0))
+        return m.group(0) if n is None else str(n)
+    return _SPOKEN_NUMBER.sub(sub, text)
+
+
+def _quantity(text: str) -> float | None:
+    text = text.lower()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    return _NUMBER_WORDS.get(text)
+
+
 OPENER_HINT = "opening line has already been spoken"
 CUES = re.compile(r"How the user sounded this turn: ([^.]+)\.")
 MEMO = re.compile(r"^(?:please\s+)?(remember|forget)\b[,:]?\s+(.+)$", re.I)
@@ -165,7 +243,8 @@ class RuleBasedLLM:
         user_text = messages[turn_start]["content"]
         results = [json.loads(m["content"]) for m in messages[turn_start:] if m["role"] == "tool"]
         available = {t["function"]["name"] for t in tools}
-        resp = self._route(user_text, results, available)
+        prior = next((str(m.get("content") or "") for m in reversed(messages[:turn_start]) if m["role"] == "assistant"), "")
+        resp = self._route(user_text, results, available, prior)
         opener = any(m["role"] == "system" and OPENER_HINT in str(m.get("content", "")) for m in messages)
         if opener and resp.content and not resp.tool_calls:
             # as prompted: lead with the headline, folding the company name into it
@@ -176,7 +255,19 @@ class RuleBasedLLM:
             resp.content = f"{paralinguistics.rule_attributes(user_text, cues, resp.content).tag()} {resp.content}"
         return resp
 
-    def _route(self, user_text: str, results: list[dict[str, Any]], available: set[str]) -> LLMResponse:
+    def _route(self, user_text: str, results: list[dict[str, Any]], available: set[str],
+               prior: str = "") -> LLMResponse:
+        if "place_order" in available:
+            routed = self._trading(user_text, results, prior)
+            if routed is not None:
+                return routed
+        if "get_valuation" in available and VALUATION.search(user_text) and not EXPLAIN.search(user_text):
+            return self._company_tool(user_text, results, "get_valuation", compose_valuation)
+        if "get_market_movers" in available and MOVERS.search(user_text):
+            done = self._of(results, "get_market_movers")
+            if not done:
+                return self._call(tool_call("get_market_movers", limit=2))
+            return self._say(compose_movers(done[0]))
         memo = MEMO.match(user_text.strip())
         if memo and memo.group(1).lower() in available:
             return self._memo(memo.group(1).lower(), memo.group(2), results)
@@ -190,6 +281,91 @@ class RuleBasedLLM:
         return self._overview(user_text, results)
 
     # --- intents -------------------------------------------------------------------------------
+
+    def _trading(self, user_text: str, results: list[dict[str, Any]], prior: str) -> LLMResponse | None:
+        user_text = spoken_numbers(user_text)
+        if not ORDER.search(user_text) and ASKED_TO_PLACE in prior and (
+                is_affirmative(user_text) or DECLINE.search(user_text)):
+            tool = "confirm_order" if is_affirmative(user_text) else "cancel_order"
+            done = self._of(results, tool)
+            if not done:
+                return self._call(tool_call(tool))
+            return self._say(compose_order(done[0]))
+        order = ORDER.search(user_text)
+        if order:
+            qty = _quantity(order.group("qty"))
+            if qty is None:
+                return None
+            resolutions = self._of(results, "resolve_company")
+            if not resolutions:
+                return self._call(tool_call("resolve_company", query=order.group("name")))
+            company = self._resolution(resolutions[0])
+            if isinstance(company, LLMResponse):
+                return company
+            placed = self._of(results, "place_order")
+            if not placed:
+                args: dict[str, Any] = {"ticker": company["ticker"], "side": order.group("side").lower(),
+                                        "quantity": qty}
+                if order.group("limit"):
+                    args.update(order_type="limit", limit_price=float(order.group("limit")))
+                return self._call(tool_call("place_order", **args))
+            return self._say(compose_order(placed[0], company["name"]))
+        if CANCEL.search(user_text):
+            done = self._of(results, "cancel_order")
+            return self._call(tool_call("cancel_order")) if not done else self._say(compose_order(done[0]))
+        if ORDERS.search(user_text):
+            done = self._of(results, "list_orders")
+            return self._call(tool_call("list_orders")) if not done else self._say(compose_orders(done[0]))
+        if PORTFOLIO.search(user_text):
+            done = self._of(results, "get_portfolio")
+            return self._call(tool_call("get_portfolio")) if not done else self._say(compose_portfolio(done[0]))
+        watch = WATCH_EDIT.search(user_text)
+        if watch:
+            resolutions = self._of(results, "resolve_company")
+            if not resolutions:
+                return self._call(tool_call("resolve_company", query=watch.group("name")))
+            company = self._resolution(resolutions[0])
+            if isinstance(company, LLMResponse):
+                return company
+            done = self._of(results, "update_watchlist")
+            if not done:
+                action = "remove" if watch.group("verb").lower() in ("remove", "take", "drop") else "add"
+                return self._call(tool_call("update_watchlist", action=action, ticker=company["ticker"]))
+            return self._say(compose_watchlist(done[0]))
+        if WATCHLIST.search(user_text):
+            done = self._of(results, "get_watchlist")
+            return self._call(tool_call("get_watchlist")) if not done else self._say(compose_watchlist(done[0]))
+        alert = ALERT.search(user_text)
+        if alert:
+            resolutions = self._of(results, "resolve_company")
+            if not resolutions:
+                return self._call(tool_call("resolve_company", query=alert.group("name")))
+            company = self._resolution(resolutions[0])
+            if isinstance(company, LLMResponse):
+                return company
+            done = self._of(results, "set_price_alert")
+            if not done:
+                direction = "above" if alert.group("dir").lower() in ("above", "over") else "below"
+                return self._call(tool_call("set_price_alert", ticker=company["ticker"], direction=direction,
+                                            price=float(alert.group("price"))))
+            return self._say(compose_alerts(done[0], company["name"]))
+        return None
+
+    def _company_tool(self, user_text: str, results: list[dict[str, Any]], tool: str,
+                      compose: Callable[[str, dict[str, Any]], str]) -> LLMResponse:
+        resolutions = self._of(results, "resolve_company")
+        if not resolutions:
+            name = VALUATION.sub(" ", user_text)
+            return self._call(tool_call("resolve_company", query=FILLER.sub(" ", name).strip() or user_text))
+        company = self._resolution(resolutions[0])
+        if isinstance(company, LLMResponse):
+            return company
+        done = self._of(results, tool)
+        if not done:
+            return self._call(tool_call(tool, ticker=company["ticker"]))
+        if "error" in done[0]:
+            return self._say(f"I couldn't work that out for {company['name']} just now.")
+        return self._say(compose(company["name"], done[0]))
 
     def _memo(self, tool: str, about: str, results: list[dict[str, Any]]) -> LLMResponse:
         done = self._of(results, tool)

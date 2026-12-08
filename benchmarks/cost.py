@@ -86,7 +86,9 @@ def estimate(arms: list[str], n_scenarios: int, reps: int, providers: Providers,
         one = 0.0
         if providers.llm == "openai":
             one += EST_LLM_CALLS * per_llm
-        if arm == "gpt_live":
+        if arm == "gpt_live_tools" and providers.live == "openai" and providers.llm != "openai":
+            one += EST_LLM_CALLS * per_llm  # its Responses backend
+        if arm.startswith("gpt_live"):
             if providers.live == "openai":
                 one += EST_SCENARIO_SECONDS / 60 * prices.live_usd_per_min
         else:

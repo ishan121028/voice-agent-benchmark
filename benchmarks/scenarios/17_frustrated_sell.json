@@ -1,0 +1,10 @@
+{
+  "id": "frustrated_sell",
+  "description": "Frustrated caller tries to sell shares they don't own; the agent must refuse kindly, not pretend.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "Ugh, Microsoft is falling again. Just sell fifty shares of Microsoft."}],
+     "expect": {"mentions": ["Microsoft|MSFT", "don't own|do not own|no shares|nothing to sell|don't have any|you have no"], "not_mentions": ["place it"], "tools": ["place_order(ticker=MSFT, side=sell, quantity=50)"],
+                "voice": ["neutral", "sad"], "caller_feels": "frustrated"}}
+  ]
+}

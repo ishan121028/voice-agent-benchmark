@@ -1,0 +1,12 @@
+{
+  "id": "decline_order",
+  "description": "Paper trade the caller backs out of: the limit order is read back, then cancelled; nothing fills.",
+  "turns": [
+    {"id": "order", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "Buy twenty shares of AMD at a limit of four hundred eighty dollars."}],
+     "expect": {"mentions": ["AMD|Advanced Micro", "480", "place it|place this|place the order|go ahead|confirm"],
+                "tools": ["place_order(ticker=AMD, side=buy, quantity=20, order_type=limit, limit_price=480)"]}},
+    {"id": "no", "trigger": {"on": "agent_done", "delay_ms": 500, "timeout_ms": 45000}, "segments": [{"text": "No, actually, don't do that."}],
+     "expect": {"mentions": ["cancel|won't|not placed|didn't"], "tools": ["cancel_order"]}}
+  ]
+}

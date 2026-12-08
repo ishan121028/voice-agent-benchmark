@@ -22,7 +22,7 @@ FAKE = Providers()
 # ---------------------------------------------------------------- scenarios
 def test_all_scenarios_load_and_select():
     all_ = load_scenarios("all")
-    assert len(all_) == 9 and len({s.id for s in all_}) == 9
+    assert len(all_) == 17 and len({s.id for s in all_}) == 17
     picked = load_scenarios("pause_mid_turn,echo_robustness")
     assert [s.id for s in picked] == ["pause_mid_turn", "echo_robustness"]
     with pytest.raises(ValueError):
@@ -96,6 +96,16 @@ def test_ungrounded_numbers_and_aggregate():
     assert ungrounded_numbers(rec) == ["7"]
     summary = aggregate([run_metrics(rec), {**run_metrics(rec), "arm": "other"}])
     assert set(summary) == {"arm", "other"} and summary["arm"]["ungrounded_numbers"] == 1
+
+
+def test_spoken_and_rounded_figures_count_as_grounded():
+    said = ("Revenue was thirty four point six billion, about 96 billion, EPS 2 dollars and 65 cents, "
+            "for the year ending January twenty fifth, twenty twenty six, and 97 billion")
+    rec = _record([_turn("q", 0, 1000)], [(1200, 2000)],
+                  text_log=[{"t_ms": 1200, "end_ms": 2000, "text": said, "kind": "answer"}],
+                  events=[{"t_ms": 1100, "kind": "response",
+                           "text": "Revenue $34.6 billion, then $96.2 billion, EPS $2.65, year ending January 25, 2026."}])
+    assert ungrounded_numbers(rec) == ["97"]
 
 
 # ---------------------------------------------------------------- cost & budget
@@ -174,15 +184,16 @@ def e2e(tmp_path_factory):
 
 def test_e2e_runs_cleanly_and_writes_outputs(e2e):
     out, res, by, _ = e2e
-    assert len(by) == 27
+    runs = len(load_scenarios("all")) * len(ARMS)
+    assert len(by) == runs
     for r in by.values():
         assert not r["timed_out"] and r["errors"] == [] and r["ungrounded_numbers"] == []
     lines = (out / "runs.jsonl").read_text().splitlines()
-    assert len(lines) == 27 and all(json.loads(x)["record"]["turns"] for x in lines)
+    assert len(lines) == runs and all(json.loads(x)["record"]["turns"] for x in lines)
     assert json.loads((out / "summary.json").read_text())["meta"]["openai_usd"] == 0
     report = (out / "report.md").read_text()
     assert "| First audio p50 (ms) |" in report and "Offline simulation" in report
-    assert len(list((out / "wav").glob("*.wav"))) == 27
+    assert len(list((out / "wav").glob("*.wav"))) == runs
 
 
 def test_rescore_reproduces_saved_metrics(e2e):
@@ -218,6 +229,34 @@ def test_e2e_every_arm_handles_correction_and_clarification(e2e):
         assert fix["content_ok"] and not fix["stop_missed"], (arm, fix)
         assert t[("clarification", arm, "q")]["content_ok"] and t[("clarification", arm, "pick")]["content_ok"]
         assert t[("missing_data", arm, "q")]["content_ok"]
+
+
+def test_e2e_every_arm_calls_the_expected_tools_and_waits_for_a_yes(e2e):
+    _, res, by, t = e2e
+    for arm in ARMS:
+        assert res["summary"][arm]["tool_recall"] == "11/11" and res["summary"][arm]["unexpected_writes"] == 0, arm
+        assert t[("buy_and_confirm", arm, "order")]["content_ok"], arm  # read back, nothing bought yet
+        assert t[("decline_order", arm, "no")]["content_ok"] and t[("frustrated_sell", arm, "q")]["content_ok"], arm
+    calls = [c["tool"] for c in json.loads(next(
+        x for x in (e2e[0] / "runs.jsonl").read_text().splitlines()
+        if '"scenario": "buy_and_confirm", "arm": "gpt_live_tools"' in x))["record"]["stats"]["tool_calls"]]
+    assert calls.index("place_order") < calls.index("confirm_order")
+
+
+def test_tool_metrics_match_arguments_and_flag_unexpected_writes():
+    from benchmarks.metrics import parse_tool_spec, tool_metrics
+
+    assert parse_tool_spec("place_order(ticker=NVDA, side=buy, quantity=10)") == (
+        "place_order", {"ticker": "NVDA", "side": "buy", "quantity": "10"})
+    turns = [_turn("q", 0, 1000, tools=["place_order(ticker=NVDA, side=buy, quantity=10)", "get_portfolio"])]
+    rec = _record(turns, [])
+    rec.stats["tool_calls"] = [
+        {"tool": "place_order", "arguments": {"ticker": "NVDA", "side": "buy", "quantity": 10.0}, "validation": "ok"},
+        {"tool": "confirm_order", "arguments": {}, "validation": "ok"},
+        {"tool": "get_portfolio", "arguments": "{}", "validation": "invalid_arguments"}]
+    m = tool_metrics(rec)
+    assert m["matched"] == 1 and m["missing"] == ["get_portfolio"] and m["rejected"] == 1
+    assert m["unexpected_writes"] == ["confirm_order"] and not m["exact"]
 
 
 def test_e2e_enhanced_truncates_history_on_interrupt(e2e):
@@ -356,3 +395,6 @@ def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
     assert answer["kind"] == "answer" and answer["t_ms"] >= prefix["end_ms"]
     assert by[("simple_question", "enhanced")]["turns"][0]["first_audio_ms"] < 500
     assert not any(k.startswith(("specul", "prefix")) for k in kinds("simple_question", "baseline"))
+    feelings = {("anxious_portfolio", "I hear you."), ("frustrated_sell", "I hear you."), ("excited_movers", "Oh, wow.")}
+    for scn, said in feelings:  # PRISM affect-first: a stated feeling gets an acknowledging opener, not "Okay."
+        assert recs[(scn, "enhanced")]["text_log"][0]["text"] == said

@@ -87,6 +87,9 @@ def test_same_utterance_ignores_case_and_punctuation():
     ("Revenue was 96 billion.", None),  # a figure: only the grounded answer may state numbers
     ("Do you mean Alphabet?", None),
     ("One moment please.", None),
+    ("Selling fifty shares of Microsoft.", None),  # a spelled-out figure and a trade claimed before the broker checked
+    ("Okay, bought it.", None),
+    ("Okay, Microsoft.", "Okay, Microsoft."),
     ("Sure, let me take a careful look at all of the recent filings for you.", None),
     ("-", None),
     (None, None),

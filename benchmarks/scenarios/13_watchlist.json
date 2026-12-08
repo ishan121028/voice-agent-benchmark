@@ -1,0 +1,10 @@
+{
+  "id": "watchlist",
+  "description": "Watchlist edit followed by a read-back of the list.",
+  "turns": [
+    {"id": "add", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Add Microsoft to my watchlist."}],
+     "expect": {"mentions": ["Microsoft|MSFT"], "tools": ["update_watchlist(action=add, ticker=MSFT)"]}},
+    {"id": "show", "trigger": {"on": "agent_done", "delay_ms": 500}, "segments": [{"text": "What's on my watchlist?"}],
+     "expect": {"mentions": ["Microsoft|MSFT"], "tools": ["get_watchlist"]}}
+  ]
+}

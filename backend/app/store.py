@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from backend.core.broker import BrokerStore
 from backend.core.memory import MemoryStore
 
 SESSION_DAYS = 30
@@ -79,6 +80,7 @@ class AppStore:
         with self.lock:
             conn.executescript(SCHEMA)
         self.memory = MemoryStore(conn, self.lock)
+        self.broker = BrokerStore(conn, self.lock)
 
     # ---------------------------------------------------------------- accounts
     def user_count(self) -> int:

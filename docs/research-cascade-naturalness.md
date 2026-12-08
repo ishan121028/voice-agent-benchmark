@@ -95,6 +95,14 @@ Recent research for further TTFT cuts (next steps):
 - **LTS-VoiceAgent** (arXiv 2601.19952): listen while thinking, with incremental reasoning on partial input.
 - **SpeakStream** (arXiv 2505.19206): TTS that streams on incremental text.
 
+## Humane delivery: PRISM (implemented)
+
+**PRISM** (Zhang et al., [arXiv:2606.12902](https://arxiv.org/abs/2606.12902), June 2026) is an empathetic spoken-dialogue cascade built from four agents. The Perceiver extracts structured paralinguistics (emotion, speaking rate, pauses, energy, fillers and a certainty score). The Manager translates them into language and later checks that the planned response fits the user. The Responder plans the content plus the reply's emotion and intensity. The Vocalizer turns (emotion, intensity) into TTS controls, refined by the user's state. It reports gains over text-only and end-to-end baselines in empathy and naturalness ratings.
+
+We picked it over ParalinGPT-style tagging alone because it closes the loop: it perceives how the caller sounds, plans an emotion, *verifies* the plan against the caller, then renders it. That loop is what made our earlier replies sound off (upbeat to a worried caller, one answer swinging between moods). `backend/core/prism.py` implements all four roles. Two changes keep it real-time: the prosody-to-language step is a template instead of an LLM call, and verification fixes the tag in place instead of asking the Responder to regenerate. See the README for details and the live comparison.
+
+The first live comparison found one gap that PRISM's later stages could not close: the reply started with a bare "Okay." while GPT-Live opened with "I hear you." So the cascade now applies PRISM's affect-first idea right at the instant opener. When the caller's words state a feeling (worried, frustrated or excited), the pre-synthesized opener acknowledges it: "I hear you." in a calm voice, or "Oh, wow.". The RelayS2S prefix model then meets the feeling in a few words. This costs no latency. The judge's acknowledgement score went from 2 to 3.7, against 4 for GPT-Live.
+
 ## Metrics
 
 - Gap from user end-of-turn to first agent audio (p50 and p95).

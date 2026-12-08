@@ -7,7 +7,7 @@ import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -15,6 +15,9 @@ from .jobs import JobManager, StaleJobError
 from .llm import ReasoningLLM
 from .market import DEFAULT_MARKET, FixtureMarket, MarketProvider
 from .memory import UserMemory
+
+if TYPE_CHECKING:
+    from .broker import PaperAccount
 from .tools import EvidenceProvider, build_tools
 from .trace import Tracer
 from .turns import classify_utterance
@@ -60,20 +63,29 @@ class ResearchService:
         stream: bool = False,
         memory: UserMemory | None = None,
         paralinguistic: bool = False,
+        account: "PaperAccount | None" = None,
     ) -> None:
         if market is None and DEFAULT_MARKET.exists():
             market = FixtureMarket(today=today)
         self.tracer = tracer or Tracer()
         self.jobs = JobManager(self.tracer, timeout_s=job_timeout_s)
+        self.account = account
+        self.tools = build_tools(provider, market, memory, account)
         self.graph = build_workflow(
-            WorkflowDeps(llm=llm, tools=build_tools(provider, market, memory), jobs=self.jobs, tracer=self.tracer,
+            WorkflowDeps(llm=llm, tools=self.tools, jobs=self.jobs, tracer=self.tracer,
                          today=today, on_event=on_event or (lambda _t, _p: None), stream=stream,
-                         paralinguistic=paralinguistic, memory_prompt=memory.prompt if memory else None),
+                         paralinguistic=paralinguistic, memory_prompt=memory.prompt if memory else None,
+                         on_turn_start=account.begin_turn if account else None),
             checkpointer=checkpointer or InMemorySaver(),
         )
         self._turns: dict[str, asyncio.Task] = {}
         self._spec_ids = itertools.count(1)
         self._last_response: dict[str, dict[str, Any]] = {}
+
+    def awaiting_answer(self, session_id: str) -> bool:
+        """The agent's last reply asked something, so a bare "yes" is an answer, not a backchannel."""
+        last = self._last_response.get(session_id)
+        return bool(last and (last["status"] == "question" or last.get("spoken_text", "").rstrip().endswith("?")))
 
     def _config(self, session_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": session_id}}
@@ -82,9 +94,7 @@ class ResearchService:
                                opener_spoken: bool = False) -> dict[str, Any] | None:
         """Handle one finalized user utterance. Returns the response, or None if it was a backchannel
         or the turn was superseded by a newer utterance before it finished."""
-        last = self._last_response.get(session_id)
-        awaiting = bool(last and last["status"] == "question")
-        kind = classify_utterance(text, awaiting_answer=awaiting)
+        kind = classify_utterance(text, awaiting_answer=self.awaiting_answer(session_id))
         revision = self.jobs.current_revision(session_id)
         self.tracer.emit("user_utterance", session_id=session_id, revision=revision, text=text, kind=kind)
         if kind != "substantive":
@@ -130,9 +140,10 @@ class ResearchService:
                   opener_spoken: bool = False) -> Speculation | None:
         """Start answering `text` before the user's turn is confirmed over. Events it emits carry the scratch
         session id, so the caller can hold them back. Returns None if the text would not start a turn."""
-        last = self._last_response.get(session_id)
-        if classify_utterance(text, awaiting_answer=bool(last and last["status"] == "question")) != "substantive":
+        if classify_utterance(text, awaiting_answer=self.awaiting_answer(session_id)) != "substantive":
             return None
+        if self.account is not None and self.account.has_pending():
+            return None  # a reply to an order read-back may execute a trade: never run it speculatively
         base = self.jobs.current_revision(session_id)
         spec = Speculation(session_id, f"{session_id}~spec{next(self._spec_ids)}", text, voice_cues,
                            opener_spoken, base)

@@ -13,11 +13,17 @@ import collections
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Callable, Protocol
 
+from backend.core.evidence import Evidence
+from backend.core.llm import SYSTEM_PROMPT, ToolCall
+from backend.core.policy import Rejection, validate_tool_call
 from backend.core.service import ResearchService
+from backend.core.tools import EvidenceListResult, FetchEvidenceResult, ResolveCompanyResult
+from backend.core.trace import tool_calls
 from backend.core.turns import classify_utterance
 
 from .audio import FRAME_BYTES, FRAME_MS, SILENCE_FRAME, duration_ms, ms_to_bytes, speech_like, split_frames
@@ -36,6 +42,43 @@ delegate to the research system. While waiting, you may say one very short ackno
 When research commentary arrives, speak it faithfully: keep every company name, figure, date and caveat exactly.
 Never give investment advice or price targets. Do not invent numbers.
 Ignore brief listener acknowledgements such as "mm-hmm" or "right" and keep talking."""
+
+TOOLS_INSTRUCTIONS = """You are the user's personal stock assistant: research on US-listed companies from SEC filings and
+daily prices, plus their paper-trading account (pretend money).
+Delegate every request about a company, prices, the user's portfolio, orders, watchlist or alerts, every correction,
+and every yes or no reply to a question you asked (such as "Shall I place it?"). While waiting, you may say one very
+short acknowledgement; for orders say something like "Let me set that up", never that you are placing or have
+placed it. Speak the backend's result faithfully: keep every company name, figure and date exactly, and when it
+ends with a question such as "Shall I place it?", ask that question word for word and wait for the answer.
+Listen to how the caller sounds and let your voice fit it: calm and steady if they sound worried or frustrated,
+warmer if they are excited, never chirpy about losses. Acknowledge strong feelings in a few words, then help.
+Never give investment advice. Do not invent numbers. Ignore brief listener acknowledgements such as "mm-hmm"."""
+
+
+def backend_instructions() -> str:
+    """The cascade's system prompt, adapted for a backend whose text GPT-Live paraphrases aloud."""
+    text = SYSTEM_PROMPT
+    start = text.index("- On your first tool call of a turn")
+    text = text[:start] + text[text.index("- When the user names a company"):]
+    start = text.index("- Every sentence that contains a figure")
+    end = text.index("- Only state figures")
+    text = (text[:start] + "- Never include evidence IDs or square brackets; the reply is spoken.\n" + text[end:])
+    return text.replace("with citations and ask", "and ask")
+
+
+def tools_session_config(tools: list[dict[str, Any]], *, model: str | None = None,
+                         backend_model: str | None = None, voice: str | None = None,
+                         instructions: str = TOOLS_INSTRUCTIONS) -> dict[str, Any]:
+    """GPT-Live with Responses delegation: its own backend model chooses the tools; this app runs them."""
+    config = session_config(model=model, voice=voice, instructions=instructions)
+    config["delegation"] = {"type": "responses", "responses": {
+        "model": backend_model or os.getenv("GPT_LIVE_BACKEND_MODEL") or os.getenv("OPENAI_LLM_MODEL", "gpt-4.1-mini"),
+        "instructions": backend_instructions(),
+        "tools": [{"type": "function", "name": t["function"]["name"], "description": t["function"]["description"],
+                   "parameters": t["function"]["parameters"]} for t in tools],
+        "tool_choice": "auto", "parallel_tool_calls": True}}
+    return config
+
 
 APPEND_MAX_CHARS = 1200  # appends are capped at 500 tokens; stay well under with sentence-aligned chunks
 CLOSE_TIMEOUT_S = 10.0  # wait this long for session.closed (it carries the final billed usage)
@@ -189,9 +232,13 @@ class GPTLiveAgent:
             "llm_usage": dict(llm),
             "closed_reason": self.closed_reason,
             "live_usage_confirmed": self.closed_reason is not None,
+            "tool_calls": self._tool_calls(),
             "errors": list(self.errors),
             "events": [{"t_ms": e.t_ms, "kind": e.kind, **e.data} for e in self.events],
         }
+
+    def _tool_calls(self) -> list[dict[str, Any]]:
+        return tool_calls(self.service.tracer.events)
 
     @property
     def busy(self) -> bool:
@@ -249,6 +296,8 @@ class GPTLiveAgent:
                 self._text_log.append(TextEvent(round(heard_at, 1), ev.get("delta", ""), "live"))
             elif kind == "session.input_transcript.delta":
                 self._input_text.append(ev.get("delta", ""))
+            elif self._on_other(ev):
+                pass
             elif kind == "session.delegation.created":
                 deleg = ev.get("delegation") or {}
                 self._event("delegation", id=deleg.get("id"), target=deleg.get("target"))
@@ -264,6 +313,10 @@ class GPTLiveAgent:
             elif kind == "error":
                 self.errors.append(json.dumps(ev.get("error", ev))[:500])
                 self._event("error", error=ev.get("error"))
+
+    def _on_other(self, ev: dict[str, Any]) -> bool:
+        """Subclass hook for events this arm does not handle; True means consumed."""
+        return False
 
     def _take_input_text(self) -> str:
         text = "".join(self._input_text[self._consumed:]).strip()
@@ -292,6 +345,121 @@ class GPTLiveAgent:
             await self.conn.send({"type": "session.commentary.append", "event_id": _event_id("commentary"),
                                   "delegation_id": delegation_id,
                                   "content": chunk})  # spoken as-is; a wrapper instruction was read aloud live
+
+
+class ToolRunner:
+    """Validates and runs one backend's tool calls with the cascade's policy (resolve first, budget per turn,
+    argument schemas, known evidence IDs). The paper account's own confirmation rules apply unchanged."""
+
+    def __init__(self, service: ResearchService) -> None:
+        self.service, self.tools = service, service.tools
+        self.resolved: dict[str, dict[str, Any]] = {}
+        self.evidence: dict[str, Evidence] = {}
+        self.count = 0
+
+    def begin_turn(self, text: str) -> None:
+        self.count = 0
+        if self.service.account is not None:
+            self.service.account.begin_turn(text)
+
+    async def run(self, call: ToolCall) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Returns (result for the model, trace record)."""
+        checked = validate_tool_call(call, self.tools, resolved_tickers=set(self.resolved),
+                                     tool_calls_this_turn=self.count, known_evidence=self.evidence)
+        self.count += 1
+        if isinstance(checked, Rejection):
+            return ({"error": checked.code, "message": checked.message},
+                    {"tool": call.name, "arguments": call.arguments, "validation": checked.code})
+        try:
+            result = await self.tools[call.name].run(checked, dict(self.evidence))
+        except Exception as exc:
+            return ({"error": "retrieval_failed", "message": str(exc)[:200]},
+                    {"tool": call.name, "arguments": checked.model_dump(mode="json"), "validation": "failed"})
+        if isinstance(result, ResolveCompanyResult) and result.status == "resolved":
+            company = result.candidates[0].model_dump()
+            self.resolved[company["ticker"]] = company
+        elif isinstance(result, EvidenceListResult | FetchEvidenceResult):
+            self.evidence.update({e.id: e for e in result.evidence})
+        return (result.model_dump(mode="json"),
+                {"tool": call.name, "arguments": checked.model_dump(mode="json"), "validation": "ok",
+                 "status": getattr(result, "status", None)})
+
+
+class GPTLiveToolsAgent(GPTLiveAgent):
+    """GPT-Live choosing and calling the same tools natively through Responses delegation.
+
+    Unlike the plain GPT-Live arm, nothing passes through the cascade's language model or grounding check: the
+    comparison isolates how well each architecture picks tools and arguments, and how it sounds doing it."""
+
+    name = "gpt_live_tools"
+
+    def __init__(self, conn: LiveConnection, *, service_factory: Callable[..., ResearchService], clock: Clock,
+                 session_id: str = "voice", transcript_wait_ms: float = 300.0,
+                 session: dict[str, Any] | None = None) -> None:
+        super().__init__(conn, service_factory=service_factory, clock=clock, session_id=session_id,
+                         transcript_wait_ms=transcript_wait_ms, session=session)
+        self.runner = ToolRunner(self.service)
+        if session is None:
+            self.session = tools_session_config([t.openai_schema() for t in self.service.tools.values()])
+        self._turn_ready: dict[str, asyncio.Task] = {}
+        self._pending: dict[str, list[asyncio.Task]] = collections.defaultdict(list)
+        self._open: set[str] = set()  # delegations whose backend hasn't given its final answer yet
+
+    @property
+    def busy(self) -> bool:
+        return super().busy or bool(self._open)
+
+    def _tool_calls(self) -> list[dict[str, Any]]:
+        return tool_calls([{"type": e.kind, **e.data} for e in self.events])
+
+    async def _begin(self, delegation_id: str) -> None:
+        await self.clock.sleep_ms(self.transcript_wait_ms)
+        text = self._take_input_text()
+        self.runner.begin_turn(text)
+        self._event("delegation_task", id=delegation_id, text=text)
+
+    async def _call(self, delegation_id: str, item: dict[str, Any]) -> None:
+        ready = self._turn_ready.get(delegation_id)
+        if ready is not None:
+            await asyncio.shield(ready)
+        call = ToolCall(id=item.get("call_id", ""), name=item.get("name", ""), arguments=item.get("arguments", "{}"))
+        output, record = await self.runner.run(call)
+        self._event("tool_proposal", delegation_id=delegation_id, **record)
+        await self.conn.send({"type": "response.item.create", "event_id": _event_id("tool"),
+                              "item": {"type": "function_call_output", "call_id": call.id,
+                                       "output": json.dumps(output)[:20000]}})
+
+    async def _continue(self, delegation_id: str) -> None:
+        calls = self._pending.pop(delegation_id, [])
+        if calls:
+            await asyncio.gather(*calls, return_exceptions=True)
+            await self.conn.send({"type": "response.create", "event_id": _event_id("continue")})
+        else:
+            self._open.discard(delegation_id)
+
+    def _on_other(self, ev: dict[str, Any]) -> bool:
+        kind = ev.get("type", "")
+        if kind == "session.delegation.created":
+            deleg = ev.get("delegation") or {}
+            did = deleg.get("id", "")
+            self._event("delegation", id=did, target=deleg.get("target"))
+            self._open = {did}  # a new turn supersedes any unfinished one
+            self._turn_ready[did] = self._spawn(self._begin(did), "delegate")
+            return True
+        if kind != "response.event":
+            return False
+        did, inner = ev.get("delegation_id") or "", ev.get("event") or {}
+        itype = inner.get("type", "")
+        if itype == "response.output_item.done" and (inner.get("item") or {}).get("type") == "function_call":
+            self._pending[did].append(self._spawn(self._call(did, inner["item"]), "delegate"))
+        elif itype in ("response.completed", "response.done", "response.incomplete"):
+            self._spawn(self._continue(did), "delegate")
+        elif itype == "response.output_text.done":
+            self._event("response", text=inner.get("text", ""))
+        elif itype in ("response.failed", "error"):
+            self._open.discard(did)
+            self.errors.append(json.dumps(inner)[:500])
+        return True
 
 
 def _event_id(prefix: str) -> str:
@@ -323,6 +491,12 @@ class FakeLiveConnection:
 
     async def start(self, session: dict[str, Any]) -> None:
         self.session = session
+        deleg = session.get("delegation") or {}
+        self._backend: dict[str, Any] | None = deleg.get("responses") if deleg.get("type") == "responses" else None
+        self._messages: list[dict[str, Any]] = []
+        self._outputs: dict[str, str] = {}
+        self._resume = asyncio.Event()
+        self._last_said = ""
 
     def _emit(self, ev: dict[str, Any]) -> None:
         self._q.put_nowait(ev)
@@ -334,6 +508,11 @@ class FakeLiveConnection:
             self._on_audio(base64.b64decode(event["audio"]))
         elif kind == "session.commentary.append":
             self._say(str(event.get("content", "")), delay_ms=self.reply_latency_ms)
+        elif kind == "response.item.create":
+            item = event.get("item") or {}
+            self._outputs[item.get("call_id", "")] = item.get("output", "")
+        elif kind == "response.create":
+            self._resume.set()
         elif kind == "session.close":
             self._emit({"type": "session.closed", "reason": "client_closed", "usage": {"seconds": self._input_s}})
             self._q.put_nowait(None)
@@ -359,12 +538,53 @@ class FakeLiveConnection:
                 if text:
                     self._emit({"type": "session.input_transcript.delta", "delta": text + " ",
                                 "start_ms": int(self._turn_start), "end_ms": int(self._t)})
-                if classify_utterance(text) == "substantive":
+                asked = self._last_said.rstrip().endswith("?")
+                if classify_utterance(text, awaiting_answer=asked and self._backend is not None) == "substantive":
                     self._n += 1
+                    target = "responses" if self._backend is not None else "client"
                     self._emit({"type": "session.delegation.created",
-                                "delegation": {"id": f"del_{self._n}", "target": "client", "offset_ms": int(self._t)}})
+                                "delegation": {"id": f"del_{self._n}", "target": target, "offset_ms": int(self._t)}})
                     self._say(self.ack_text)
+                    if self._backend is not None:
+                        asyncio.ensure_future(self._run_backend(f"del_{self._n}", text))
         self._emit({"type": "session.usage.updated", "usage": {"seconds": round(self._input_s, 2)}})
+
+    async def _run_backend(self, did: str, text: str) -> None:
+        """Stand-in for the Responses backend: the offline rule-based model picks tools from the session's list."""
+        from backend.core.llm import RuleBasedLLM
+
+        llm = RuleBasedLLM()
+        tools = [{"type": "function", "function": {"name": t["name"]}} for t in self._backend.get("tools", [])]
+        self._messages.append({"role": "user", "content": text})
+
+        def wrap(inner: dict[str, Any]) -> None:
+            self._emit({"type": "response.event", "delegation_id": did, "event": inner})
+
+        for _ in range(8):
+            await self.clock.sleep_ms(self.reply_latency_ms)
+            resp = await llm.complete(self._messages, tools)
+            wrap({"type": "response.created"})
+            if not resp.tool_calls:
+                answer = re.sub(r"\s*\[[^\]]+\]", "", resp.content or "")
+                self._messages.append({"role": "assistant", "content": resp.content or ""})
+                wrap({"type": "response.output_text.done", "text": answer})
+                wrap({"type": "response.completed"})
+                self._last_said = answer
+                self._say(answer)
+                return
+            self._messages.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in resp.tool_calls]})
+            self._resume.clear()
+            for c in resp.tool_calls:
+                wrap({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": c.id,
+                                                                    "name": c.name, "arguments": c.arguments}})
+            wrap({"type": "response.completed"})
+            while not (self._resume.is_set() and all(c.id in self._outputs for c in resp.tool_calls)):
+                await self.clock.sleep_ms(20)
+            for c in resp.tool_calls:
+                self._messages.append({"role": "tool", "tool_call_id": c.id,
+                                       "content": json.dumps({"tool": c.name, **json.loads(self._outputs[c.id])})})
 
     def _say(self, text: str, *, delay_ms: float = 0.0) -> None:
         prev = self._speaking

@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from backend.core.broker import PaperAccount
 from backend.core.evidence import Snapshot
 from backend.core.llm import OpenAIChatLLM, RuleBasedLLM
+from backend.core.market import FixtureMarket
 from backend.core.service import ResearchService
 from backend.core.tools import FixtureProvider
 from backend.core.trace import Tracer
@@ -14,7 +16,7 @@ from backend.voice.cascade import CascadeAgent, DelayedLLM, make_config
 from backend.voice.clock import Clock
 from backend.voice.emotion import Emotion2Vec
 from backend.voice.gpt_live import INSTRUCTIONS as LIVE_INSTRUCTIONS
-from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, WebSocketLiveConnection, session_config
+from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, GPTLiveToolsAgent, WebSocketLiveConnection, session_config
 from backend.voice.relay import OpenAIPrefix, RuleBasedPrefix
 from backend.voice.stt import FakeSTT, OpenAIRealtimeSTT, ScriptOracle
 from backend.voice.tts import CartesiaTTS, FakeTTS, OpenAITTS
@@ -22,7 +24,7 @@ from backend.voice.turn_detector import SmartTurnDetector
 
 from .cost import Providers
 
-ARMS = ("baseline", "enhanced", "gpt_live")
+ARMS = ("baseline", "enhanced", "gpt_live", "gpt_live_tools")
 
 
 _LOCAL_MODELS: dict[str, Any] = {}  # loaded once per process, shared by every agent
@@ -54,10 +56,11 @@ class FakeTimings:
 def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptOracle, snapshot: Snapshot,
                 timings: FakeTimings | None = None, trace_path: str | None = None,
                 overrides: dict[str, Any] | None = None, market: Any = None, memory: Any = None,
-                phrase_cache: dict[str, bytes] | None = None) -> Any:
+                phrase_cache: dict[str, bytes] | None = None, broker: tuple[Any, int] | None = None) -> Any:
     """`market` is a MarketProvider for share prices; None means the frozen price snapshot.
     `memory` is a UserMemory: what the agent remembers about the caller across calls (None: no memory).
-    `phrase_cache` is shared between cascade calls so fixed phrases (fillers, openers) are synthesized once."""
+    `phrase_cache` is shared between cascade calls so fixed phrases (fillers, openers) are synthesized once.
+    `broker` is (BrokerStore, user_id): the caller's paper-trading account (None: no trading tools)."""
     timings = timings or FakeTimings()
 
     def service_factory(on_event: Callable[[str, dict[str, Any]], None], stream: bool = False,
@@ -65,9 +68,14 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
         provider = FixtureProvider(snapshot)
         llm = (OpenAIChatLLM() if providers.llm == "openai"
                else DelayedLLM(RuleBasedLLM(), clock, timings.llm_delay_ms))
+        account = None
+        if broker is not None:
+            account = PaperAccount(broker[0], broker[1], market or FixtureMarket(today=provider.today),
+                                   today=provider.today)
+            account.drop_stale_pending()
         return ResearchService(llm, provider, today=provider.today, tracer=Tracer(trace_path),
                                on_event=on_event, job_timeout_s=15.0, market=market, stream=stream,
-                               memory=memory, paralinguistic=paralinguistic)
+                               memory=memory, paralinguistic=paralinguistic, account=account)
 
     if arm in ("baseline", "enhanced"):
         stt = (OpenAIRealtimeSTT() if providers.stt == "openai"
@@ -91,4 +99,11 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
         if note:  # GPT-Live greets and chats itself; research (with the same memory) is delegated
             session = session_config(instructions=f"{LIVE_INSTRUCTIONS}\n{note}")
         return GPTLiveAgent(conn, service_factory=service_factory, clock=clock, session=session)
+    if arm == "gpt_live_tools":
+        conn = WebSocketLiveConnection() if providers.live == "openai" else FakeLiveConnection(oracle, clock)
+        agent = GPTLiveToolsAgent(conn, service_factory=service_factory, clock=clock)
+        note = memory.prompt() if memory is not None else None
+        if note:
+            agent.session["instructions"] += f"\n{note}"
+        return agent
     raise ValueError(f"unknown arm {arm!r}; choose from {ARMS}")

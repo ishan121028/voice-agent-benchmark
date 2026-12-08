@@ -1,0 +1,10 @@
+{
+  "id": "excited_movers",
+  "description": "Excited caller asks what moved; the agent should name the biggest mover and match the energy.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "Wow, the market went crazy today! What moved the most?"}],
+     "expect": {"mentions": ["AMD|Advanced Micro"], "tools": ["get_market_movers"],
+                "voice": ["happy", "surprised", "neutral"], "caller_feels": "excited"}}
+  ]
+}

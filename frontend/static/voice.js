@@ -84,6 +84,44 @@ function renderMemory(mem) {
 
 async function loadMemory() { renderMemory(await api('/api/memories')); }
 
+const money = (x) => x == null ? '–' : '$' + Number(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const shares = (n) => `${Number(n).toLocaleString()} share${n === 1 ? '' : 's'}`;
+const ORDER_WORDS = { filled: 'done', open: 'waiting for price', needs_confirmation: 'waiting for your yes',
+  cancelled: 'cancelled', not_confirmed: 'not placed', rejected: 'not possible' };
+
+function renderAccount(a) {
+  $('total').textContent = money(a.total); $('cash').textContent = money(a.cash);
+  const list = (id, items, empty, row) => {
+    $(id).innerHTML = '';
+    if (!items.length) $(id).appendChild(el('li', empty, 'muted'));
+    for (const it of items) $(id).appendChild(row(it));
+  };
+  list('holdings', a.holdings, 'No shares yet, all cash.', (h) => {
+    const li = el('li'); li.appendChild(el('span', `${h.ticker} · ${shares(h.shares)}`));
+    const g = h.gain_pct == null ? '' : ` (${h.gain_pct >= 0 ? '+' : ''}${h.gain_pct.toFixed(1)}%)`;
+    li.appendChild(el('span', money(h.value) + g, h.gain_pct > 0 ? 'up' : h.gain_pct < 0 ? 'down' : 'muted'));
+    return li;
+  });
+  list('orders', a.orders.slice(0, 5), 'No orders yet.', (o) => {
+    const li = el('li');
+    const at = o.fill_price ? ` at ${money(o.fill_price)}` : o.limit_price ? ` at ${money(o.limit_price)} or better` : '';
+    li.appendChild(el('span', `${o.side === 'buy' ? 'Buy' : 'Sell'} ${shares(o.quantity)} of ${o.ticker}${at}`));
+    li.appendChild(el('span', ORDER_WORDS[o.status] || o.status, 'muted'));
+    return li;
+  });
+  $('watch').innerHTML = '';
+  if (!a.watchlist.length) $('watch').appendChild(el('span', 'Nothing yet.', 'muted'));
+  for (const t of a.watchlist) $('watch').appendChild(el('span', t, 'chip'));
+  list('alerts', a.alerts, 'None yet.', (x) => el('li', `Tell me if ${x.ticker} ${x.direction === 'below' ? 'drops below' : 'rises above'} ${money(x.price)}`));
+}
+
+async function loadAccount() { renderAccount(await api('/api/account')); }
+
+$('reset').onclick = async () => {
+  if (!confirm('Clear your practice portfolio and start again with $100,000?')) return;
+  renderAccount(await api('/api/account', { method: 'POST', body: JSON.stringify({ action: 'reset' }) }));
+};
+
 function when(iso) {
   return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
@@ -157,7 +195,7 @@ async function start() {
     if (typeof e.data !== 'string') { playback.port.postMessage(e.data, [e.data]); return; }
     const m = JSON.parse(e.data);
     if (m.type === 'ready') { ready = true; setStatus(`${NAMES[mode]} is listening. Go ahead.`); }
-    else if (m.type === 'text') renderLog(m.log);
+    else if (m.type === 'text') { renderLog(m.log); if (!accountTimer) accountTimer = setTimeout(() => { accountTimer = null; loadAccount(); }, 1500); }
     else if (m.type === 'status') setStatus(`${NAMES[mode]} · ${Math.floor(m.t_ms / 60000)}:${String(Math.floor(m.t_ms / 1000) % 60).padStart(2, '0')} · ${m.busy ? 'thinking…' : 'listening'}`);
     else if (m.type === 'error') setStatus(m.message, true);
     else if (m.type === 'ended') setStatus(m.reason === 'time limit reached' ? 'Call ended: time limit reached.' : 'Call ended.');
@@ -174,7 +212,7 @@ function cleanup() {
   if (inCall) {
     inCall = false;
     // the server saves what was discussed when the call closes
-    setTimeout(() => { loadMemory(); loadCalls(); loadMe(); }, 800);
+    setTimeout(() => { loadMemory(); loadCalls(); loadMe(); loadAccount(); }, 800);
   }
 }
 
@@ -185,4 +223,5 @@ function stop() {
 }
 
 $('call').onclick = start;
-loadMe(); loadMemory(); loadCalls();
+let accountTimer = null;
+loadMe(); loadMemory(); loadCalls(); loadAccount();

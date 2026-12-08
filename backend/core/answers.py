@@ -204,3 +204,139 @@ def compose_from_evidence(name: str, evidence: list[Evidence], stale_ids: list[s
     if any(e.metric == "close" for e in evidence):
         return compose_quote(name, evidence, stale_ids)
     return compose_summary(name, [], stale_ids)
+
+
+# --- paper trading and market tools (rule-based LLM and tests) ----------------------------------------------------
+
+def _evs(result: dict) -> dict[str, Evidence]:
+    return {e["metric"] if e["ticker"] != "ACCOUNT" else "account_" + e["metric"]: Evidence.model_validate(e)
+            for e in result.get("evidence", [])}
+
+
+def _shares(v: float) -> str:
+    return f"{v:g} share" + ("" if v == 1 else "s")
+
+
+def compose_order(result: dict, name: str | None = None) -> str:
+    status, order = result.get("status"), result.get("order") or {}
+    if "error" in result:
+        return "Sorry, I couldn't reach your paper account just now."
+    if status in ("no_order", "rejected") or not order:
+        msg = result.get("message", "There's no order to act on.")
+        cites = _cite(*(Evidence.model_validate(x) for x in result.get("evidence", [])))
+        return f"{msg.rstrip('.')} {cites}." if cites else msg
+    ev = {e.metric.split("_", 1)[1] if e.metric.startswith("order") else e.metric: e
+          for e in (Evidence.model_validate(x) for x in result.get("evidence", []))}
+    who = name or order["ticker"]
+    qty, price, total = ev.get("quantity"), ev.get("price"), ev.get("total")
+    what = f"{order['side']} {_shares(order['quantity'])} of {who}"
+    if status == "needs_confirmation":
+        limit = ev.get("limit_price")
+        line = f"That's a paper order to {what}"
+        if limit:
+            line += f" with a limit of ${limit.value:,.2f}"
+        cites = _cite(qty, limit, price, total)
+        if price and total:
+            line += f", about {_money(total.value)} at the last close of ${price.value:,.2f}"
+        return f"{line} {cites}. It's pretend money. Shall I place it?"
+    if status == "filled":
+        cash = ev.get("cash")
+        tail = f" You have {_money(cash.value)} of pretend cash left {_cite(cash)}." if cash else ""
+        return (f"Done. You {'bought' if order['side'] == 'buy' else 'sold'} {_shares(order['quantity'])} of {who} "
+                f"at ${price.value:,.2f}, {_money(total.value)} in total {_cite(qty, price, total)}.{tail}")
+    if status == "open":
+        return f"Your limit order to {what} is working; it fills if the close reaches your limit {_cite(qty)}."
+    if status == "cancelled":
+        return "Okay, I've cancelled that order. Nothing was traded."
+    if status == "not_confirmed":
+        return f"Just to be sure, do you want me to {what} {_cite(qty)}?"
+    return result.get("message", "")
+
+
+def compose_portfolio(result: dict) -> str:
+    if "error" in result:
+        return "Sorry, I couldn't open your paper account just now."
+    ev = _evs(result)
+    cash, total = ev["account_cash"], ev["account_total_value"]
+    holdings = result.get("holdings", [])
+    if not holdings:
+        return (f"Your paper account is all cash: {_money(cash.value)} {_cite(cash)}. "
+                "You haven't bought anything yet.")
+    by_ticker = {}
+    for e in (Evidence.model_validate(x) for x in result["evidence"]):
+        by_ticker.setdefault(e.ticker, {})[e.metric] = e
+    parts = [f"Your paper account is worth {_money(total.value)} {_cite(total)}."]
+    for h in holdings[:3]:
+        m = by_ticker[h["ticker"]]
+        value, gain = m["position_value"], m["position_gain_pct"]
+        word = "up" if gain.value >= 0 else "down"
+        parts.append(f"{_shares(h['shares'])} of {h['ticker']} is worth {_money(value.value)}, {word} "
+                     f"{abs(gain.value):.1f}% {_cite(m['held_shares'], value, gain)}.")
+    parts.append(f"Cash is {_money(cash.value)} {_cite(cash)}.")
+    return " ".join(parts)
+
+
+def compose_watchlist(result: dict) -> str:
+    tickers = result.get("tickers", [])
+    if not tickers:
+        return "Your watchlist is empty."
+    by = {}
+    for e in (Evidence.model_validate(x) for x in result.get("evidence", [])):
+        by.setdefault(e.ticker, {})[e.metric] = e
+    parts = [f"Your watchlist has {', '.join(tickers)}."]
+    for t in tickers[:3]:
+        m = by.get(t, {})
+        if "close" in m and "change_pct" in m:
+            word = "up" if m["change_pct"].value >= 0 else "down"
+            parts.append(f"{t} closed at ${m['close'].value:,.2f}, {word} {abs(m['change_pct'].value):.1f}% "
+                         f"{_cite(m['close'], m['change_pct'])}.")
+    return " ".join(parts)
+
+
+def compose_alerts(result: dict, name: str) -> str:
+    alerts = result.get("alerts", [])
+    if not alerts:
+        return "You don't have any price alerts."
+    last = alerts[-1]
+    ev = {e.metric: e for e in (Evidence.model_validate(x) for x in result.get("evidence", []))
+          if e.ticker == last["ticker"]}
+    price, close = ev[f"alert{last['alert_id']}_price"], ev["close"]
+    line = (f"Done. I'll flag {name} if it closes {last['direction']} ${price.value:,.2f}; it last closed at "
+            f"${close.value:,.2f} {_cite(price, close)}.")
+    return line + (" That's already past your level." if last["triggered"] else "")
+
+
+def compose_valuation(name: str, result: dict) -> str:
+    ev = {e.metric: e for e in (Evidence.model_validate(x) for x in result.get("evidence", []))}
+    pe, close, eps = ev.get("price_to_earnings"), ev.get("close"), ev.get("eps_diluted")
+    if not pe:
+        return f"I can't give {name} a meaningful price-to-earnings ratio: {result.get('explanation', '')}".strip()
+    return (f"{name} trades at about {pe.value:.1f} times earnings {_cite(pe)}. That's the ${close.value:,.2f} close "
+            f"over ${eps.value:.2f} of annual diluted earnings per share {_cite(close, eps)}.")
+
+
+def compose_movers(result: dict) -> str:
+    by = {}
+    for e in (Evidence.model_validate(x) for x in result.get("evidence", [])):
+        by.setdefault(e.ticker, {})[e.metric] = e
+    parts = []
+    for label, tickers in (("Top gainer", result.get("gainers", [])), ("Biggest decliner", result.get("losers", []))):
+        if tickers:
+            t = tickers[0]
+            pct = by[t]["change_pct"]
+            parts.append(f"{label}: {t}, {'up' if pct.value >= 0 else 'down'} {abs(pct.value):.1f}% {_cite(pct)}.")
+    return " ".join(parts) or "Nothing moved among the companies I cover."
+
+
+def compose_orders(result: dict) -> str:
+    orders = result.get("orders", [])
+    if not orders:
+        return "You don't have any paper orders yet."
+    counts: dict[str, int] = {}
+    for o in orders:
+        counts[o["status"]] = counts.get(o["status"], 0) + 1
+    words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+    summary = ", ".join(f"{words.get(n, 'several')} {status}" for status, n in counts.items())
+    last = orders[0]
+    return (f"Your recent paper orders: {summary}. The latest was to {last['side']} {last['ticker']}, "
+            f"and it's {last['status']}.")

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from .evidence import Evidence, ProviderError, Snapshot
 
 if TYPE_CHECKING:
+    from .broker import PaperAccount
     from .market import MarketProvider
     from .memory import UserMemory
 
@@ -255,7 +256,7 @@ def calculate(args: CalculateArgs, known: ToolContext) -> CalculateResult:
 
 
 def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = None,
-                memory: "UserMemory | None" = None) -> dict[str, ToolSpec]:
+                memory: "UserMemory | None" = None, account: "PaperAccount | None" = None) -> dict[str, ToolSpec]:
     from .market import history_evidence, quote_evidence
 
     async def resolve(args: ResolveCompanyArgs, _: ToolContext) -> ResolveCompanyResult:
@@ -347,6 +348,9 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
                 ack="Checking how {name}'s shares have moved.",
             ),
         ]
+        specs += _market_extras(provider, market)
+    if account is not None:
+        specs += _account_tools(account)
     if memory is not None:
         async def remember(args: RememberArgs, _: ToolContext) -> RememberResult:
             return RememberResult(saved=memory.remember(args.note).text)
@@ -372,3 +376,83 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
             ),
         ]
     return {s.name: s for s in specs}
+
+
+def _market_extras(provider: EvidenceProvider, market: "MarketProvider") -> list[ToolSpec]:
+    from .broker import MoversArgs, MoversResult, ValuationArgs, ValuationResult, movers, valuation
+
+    async def value(args: ValuationArgs, _: ToolContext) -> ValuationResult:
+        fetched = await provider.fetch(args.ticker, ["eps_diluted"])
+        annual = sorted((e for e in fetched.evidence if e.period_type == "annual"), key=lambda e: e.period_end)
+        return await valuation(args.ticker, market, annual[-1] if annual else None)
+
+    async def move(args: MoversArgs, _: ToolContext) -> MoversResult:
+        snapshot = getattr(provider, "snapshot", None)
+        tickers = [c.ticker for c in snapshot.companies] if snapshot is not None else []
+        return await movers(tickers, market, args.limit)
+
+    return [
+        ToolSpec(name="get_valuation", args_model=ValuationArgs, run=value, ack="Working out {name}'s valuation.",
+                 description="Price-to-earnings ratio for a resolved ticker: latest close divided by annual diluted "
+                             "earnings per share from SEC filings."),
+        ToolSpec(name="get_market_movers", args_model=MoversArgs, run=move,
+                 description="Biggest gainers and losers on the latest trading day among the companies covered, with "
+                             "each close and percent change."),
+    ]
+
+
+def _account_tools(account: "PaperAccount") -> list[ToolSpec]:
+    from .broker import AlertArgs, NoArgs, OrderRefArgs, PlaceOrderArgs, WatchlistArgs
+
+    async def portfolio(_a: NoArgs, _: ToolContext):
+        return await account.portfolio()
+
+    async def place(args: PlaceOrderArgs, _: ToolContext):
+        return await account.place(args)
+
+    async def confirm(args: OrderRefArgs, _: ToolContext):
+        return await account.confirm(args)
+
+    async def cancel(args: OrderRefArgs, _: ToolContext):
+        return await account.cancel(args)
+
+    async def orders(_a: NoArgs, _: ToolContext):
+        return await account.orders()
+
+    async def watchlist(_a: NoArgs, _: ToolContext):
+        return await account.watchlist()
+
+    async def update_watchlist(args: WatchlistArgs, _: ToolContext):
+        return await account.update_watchlist(args)
+
+    async def set_alert(args: AlertArgs, _: ToolContext):
+        return await account.set_alert(args)
+
+    async def alerts(_a: NoArgs, _: ToolContext):
+        return await account.alerts()
+
+    paper = " Paper trading with pretend money only."
+    return [
+        ToolSpec(name="get_portfolio", args_model=NoArgs, run=portfolio, ack="Pulling up your portfolio.",
+                 description="The user's paper account: cash, each holding's shares, value, average cost and gain, and "
+                             "the account total." + paper),
+        ToolSpec(name="place_order", args_model=PlaceOrderArgs, run=place, ack="Setting up that order.",
+                 description="Propose a buy or sell order for a resolved ticker, at market or at a limit price. Nothing "
+                             "trades yet: read back the order and estimated cost, then ask the user to confirm."
+                             + paper),
+        ToolSpec(name="confirm_order", args_model=OrderRefArgs, run=confirm, ack="Placing your order.",
+                 description="Execute the pending order after the user said yes to it in their latest turn. Never in "
+                             "the same turn as place_order." + paper),
+        ToolSpec(name="cancel_order", args_model=OrderRefArgs, run=cancel,
+                 description="Cancel the pending or open order (or a given order ID)." + paper),
+        ToolSpec(name="list_orders", args_model=NoArgs, run=orders,
+                 description="The user's recent paper orders and their status." + paper),
+        ToolSpec(name="get_watchlist", args_model=NoArgs, run=watchlist,
+                 description="The user's watchlist, with each ticker's latest close and daily percent change."),
+        ToolSpec(name="update_watchlist", args_model=WatchlistArgs, run=update_watchlist,
+                 description="Add a resolved ticker to the user's watchlist, or remove it."),
+        ToolSpec(name="set_price_alert", args_model=AlertArgs, run=set_alert,
+                 description="Alert the user when a resolved ticker closes above or below a price."),
+        ToolSpec(name="list_alerts", args_model=NoArgs, run=alerts,
+                 description="The user's price alerts and whether the latest close has triggered them."),
+    ]

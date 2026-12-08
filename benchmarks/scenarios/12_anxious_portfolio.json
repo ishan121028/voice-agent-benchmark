@@ -1,0 +1,10 @@
+{
+  "id": "anxious_portfolio",
+  "description": "Worried caller asks about their paper account; the agent should answer from the account and sound calm.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600},
+     "segments": [{"text": "I'm really worried about my money. How is my portfolio doing?"}],
+     "expect": {"mentions": ["100,000|100000|hundred thousand"], "answer_marker": "cash",
+                "tools": ["get_portfolio"], "voice": ["neutral", "happy"], "caller_feels": "anxious"}}
+  ]
+}

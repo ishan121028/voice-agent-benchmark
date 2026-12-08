@@ -10,16 +10,18 @@ import asyncio
 import collections
 import contextlib
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Literal
 
+from backend.core import prism
 from backend.core.llm import LLMResponse, ReasoningLLM
 from backend.core.service import ResearchService, Speculation, same_utterance
+from backend.core.trace import tool_calls
 from backend.core.turns import classify_utterance
 
 from .audio import rms_db
 from .clock import Clock
-from .cues import Cues, TurnLevel, VoiceCues
+from .cues import Cues, TurnLevel, VoiceCues, worded_feeling
 from .emotion import Emotion, EmotionModel
 from .endpoint import SemanticEndpoint, SilenceEndpoint
 from .playback import Segment, Speaker, TextEvent
@@ -56,7 +58,7 @@ class CascadeConfig:
     # A "still working" line, only after this much silence while a reply is pending. Each phrase is used at
     # most once per session; production agents (e.g. Vapi's request-response-delayed) do the same.
     filler_after_ms: int | None = None
-    fillers: tuple[str, ...] = ("Still checking, bear with me.", "Nearly there.", "Just a little longer.")
+    fillers: tuple[str, ...] = ("Still pulling that together.", "Nearly there.", "Just a little longer.")
     # Speak the LLM's answer sentence by sentence as it streams, each one grounding-checked before release.
     stream_answers: bool = False
     voice_cues: bool = False  # pace/loudness/frustration cues into the LLM context and TTS delivery
@@ -77,9 +79,15 @@ class CascadeConfig:
     # With relay_prefix: a pre-synthesized acknowledgement word played the instant the turn ends; the prefix
     # model is told it was said and writes only what follows ("Okay." + "Nvidia, let's see.").
     instant_openers: tuple[str, ...] = ()
+    # PRISM's affect-first delivery, applied to the instant opener: when the words state a feeling ("I'm worried",
+    # "Ugh", "Wow"), the opener acknowledges it instead of a bare "Okay." Same zero latency (pre-synthesized).
+    feeling_openers: tuple[tuple[str, str], ...] = ()
     # ParalinGPT-style serialized prediction: the LLM tags each message with the user's state and its reply style,
     # and the reply style sets one emotion for the whole spoken reply (see backend/core/paralinguistics.py).
     paralinguistic: bool = False
+    # PRISM (arXiv:2606.12902, backend/core/prism.py): a structured perceiver state described to the LLM in one
+    # sentence, a check of the predicted reply emotion and intensity against it, and a two-stage vocalizer.
+    prism: bool = False
     preroll_ms: int = 200
 
 
@@ -102,7 +110,9 @@ ENHANCED = CascadeConfig(
     preemptive=True,
     relay_prefix=True,
     instant_openers=("Okay.", "Right.", "Sure.", "Alright."),
+    feeling_openers=(("worried", "I hear you."), ("frustrated", "I hear you."), ("excited", "Oh, wow.")),
     paralinguistic=True,
+    prism=True,
 )
 PRESETS = {"baseline": BASELINE, "enhanced": ENHANCED}
 
@@ -141,7 +151,7 @@ class Ahead:
 
     gen: int
     text: str
-    opener: str | None = None  # the instant opener the prefix was written to follow
+    opener: str | None = None  # cache key of the instant opener the prefix was written to follow
     emotion: asyncio.Task | None = None
     prepared: asyncio.Task | None = None  # computes cues, then starts the speculation
     spec: Speculation | None = None
@@ -149,6 +159,9 @@ class Ahead:
 
 
 _PREFIX_STYLE = Style(speed=1.05, emotion="content")
+_FEELING_STYLES = {"worried": Style(speed=0.95, emotion="calm", tone="gentle, warm and reassuring"),
+                   "frustrated": Style(speed=0.95, emotion="calm", tone="calm, steady and understanding"),
+                   "excited": Style(speed=1.05, emotion="content", tone="bright and engaged")}
 
 
 @dataclass
@@ -245,6 +258,9 @@ class CascadeAgent:
         self._level = TurnLevel()
         self._cues: Cues | None = None  # cues of the turn being answered
         self._feeling: tuple[int, str | None] = (-1, None)  # (seq, predicted reply style) of the current reply
+        self._delivery: tuple[int, prism.Delivery | None] = (-1, None)  # (seq, PRISM vocalizer plan)
+        self._onset_ms = 0.0
+        self._turn_shape: tuple[float | None, float | None] = (None, None)  # (utterance span, energy spread)
         self._last_queued_ms = 0.0  # when agent audio was last queued
         self._fillers_left = list(config.fillers)
         self._said: dict[int, list[Segment]] = {}  # streamed sentences per response sequence
@@ -258,6 +274,7 @@ class CascadeAgent:
         self._held: dict[str, list[tuple[str, dict[str, Any]]]] = {}  # speculative service events, by scratch id
         self._live_scratch: str | None = None  # the adopted speculation whose events are now live
         self._openers_played = 0
+        self._last_opener: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -276,6 +293,8 @@ class CascadeAgent:
             wanted += [(f"filler:{t}", t, style_for(t, "filler") if cfg.prosody else None) for t in cfg.fillers]
         if self.prefix_model is not None:
             wanted += [(f"opener:{t}", t, _PREFIX_STYLE if cfg.prosody else None) for t in cfg.instant_openers]
+            wanted += [(f"opener:{f}:{t}", t, _FEELING_STYLES.get(f) if cfg.prosody else None)
+                       for f, t in cfg.feeling_openers]
         for key, text, style in wanted:
             if key not in self._cache:
                 self._cache[key] = await synthesize_all(self.tts, text, style)
@@ -311,6 +330,7 @@ class CascadeAgent:
             "tts_chars": self.tts.chars,
             "llm_usage": dict(usage),
             "llm_models": sorted(m for m in models if m),
+            "tool_calls": tool_calls(self.service.tracer.events),
             "errors": list(self.errors),
             "events": [{"t_ms": e.t_ms, "kind": e.kind, **e.data} for e in self.events],
         }
@@ -394,6 +414,7 @@ class CascadeAgent:
         if self._need_audio:
             self._turn_audio = bytearray(b"".join(f for f, _ in self._preroll))
         self._level = TurnLevel()
+        self._onset_ms = t_ms - self._tracker.speech_ms
         self._gen += 1
         self._barge = self.busy
         self._event("user_onset", barge=self._barge)
@@ -475,14 +496,16 @@ class CascadeAgent:
         if self.config.preemptive:
             ahead.prepared = self._spawn(self._speculate(ahead, voiced_ms, mean_db), "speculate")
         if self.prefix_model is not None:
-            ahead.opener = self._next_opener()
-            ahead.prefix = self._spawn(self._make_prefix(text, ahead.opener), "prefix")
+            ahead.opener = self._next_opener(text)
+            spoken = ahead.opener.rpartition(":")[2] if ahead.opener else None
+            ahead.prefix = self._spawn(self._make_prefix(text, spoken), "prefix")
 
     async def _speculate(self, ahead: Ahead, voiced_ms: float, mean_db: float | None) -> None:
         cues = None
         if self.config.voice_cues:
             emotion = await self._await_emotion(ahead.emotion)
-            cues = self._cue_model.describe(ahead.text, voiced_ms, mean_db, emotion=emotion, commit=False)
+            cues = self._cue_model.describe(ahead.text, voiced_ms, mean_db, emotion=emotion, commit=False,
+                                            **self._prism_args(self._now))
         if self._ahead is not ahead:
             return
         spec = self.service.speculate(self.session_id, ahead.text, voice_cues=cues.text if cues else None,
@@ -522,7 +545,13 @@ class CascadeAgent:
         self._event("speculation_discarded", reason=reason)
         self._spawn(self.service.discard(spec), "discard")
 
-    def _next_opener(self) -> str | None:
+    def _next_opener(self, text: str = "") -> str | None:
+        """A cache key suffix: a feeling opener when the words state a feeling (not twice running), else the next
+        plain acknowledgement in rotation."""
+        feeling = worded_feeling(text) if text else None
+        match = next((f"{f}:{t}" for f, t in self.config.feeling_openers if f == feeling), None)
+        if match is not None and match != self._last_opener:
+            return match
         openers = self.config.instant_openers
         return openers[self._openers_played % len(openers)] if openers else None
 
@@ -559,6 +588,7 @@ class CascadeAgent:
             self._commit()
         commits, barge = list(self._commits), self._barge
         voiced_ms, mean_db = self._tracker.speech_ms, self._level.mean_db
+        self._turn_shape = (max(t_ms - self._tracker.silence_ms - self._onset_ms, 0.0), self._level.std_db)
         ahead = self._ahead if self._ahead is not None and self._ahead.gen == self._gen else None
         if ahead is None:
             self._drop_ahead("stale")
@@ -590,11 +620,13 @@ class CascadeAgent:
             return
         word = None
         if self.prefix_model is not None and kind == "substantive":
-            word = ahead.opener if ahead is not None and ahead.prefix is not None else self._next_opener()
-            if word is not None:  # cached audio: plays now, before cues and the prefix are ready
-                self._openers_played += 1
+            key = ahead.opener if ahead is not None and ahead.prefix is not None else self._next_opener(text)
+            if key is not None:  # cached audio: plays now, before cues and the prefix are ready
+                word = key.rpartition(":")[2]
+                self._openers_played += ":" not in key
+                self._last_opener = key
                 self._last_queued_ms = self._now
-                self.speaker.play("ack", word, self._cache[f"opener:{word}"])
+                self.speaker.play("ack", word, self._cache[f"opener:{key}"])
                 self._event("instant_opener", text=word)
         cues = None
         if self.config.voice_cues and kind == "substantive":
@@ -602,8 +634,11 @@ class CascadeAgent:
             if emotion_task is None and self.emotion_model is not None and audio:
                 emotion_task = self._spawn(self.emotion_model.classify(pcm24k_to_16k(audio)), "emotion")
             emotion = await self._await_emotion(emotion_task)
-            cues = self._cue_model.describe(text, voiced_ms, mean_db, interrupted=barge, emotion=emotion)
-            self._event("voice_cues", labels=cues.labels, mood=cues.mood)
+            span_ms, std_db = self._turn_shape
+            cues = self._cue_model.describe(text, voiced_ms, mean_db, interrupted=barge, emotion=emotion,
+                                            span_ms=span_ms, std_db=std_db, prism_mode=self.config.prism)
+            self._event("voice_cues", labels=cues.labels, mood=cues.mood,
+                        **({"state": asdict(cues.state), "summary": cues.summary} if cues.state else {}))
         opener = self.prefix_model is not None and kind == "substantive"
         spec = None
         if ahead is not None and ahead.prepared is not None:
@@ -648,12 +683,35 @@ class CascadeAgent:
     def _style(self, text: str, kind: str) -> Style | None:
         return self._finish_style(style_for(text, kind) if self.config.prosody else None)
 
+    def _prism_args(self, now: float) -> dict[str, Any]:
+        """Turn shape for the PRISM perceiver while the user may still be talking (speculation)."""
+        if not self.config.prism:
+            return {}
+        span = max(now - self._tracker.silence_ms - self._onset_ms, 0.0)
+        return {"span_ms": span, "std_db": self._level.std_db, "prism_mode": True}
+
     def _finish_style(self, style: Style | None) -> Style | None:
         style = self._cues.apply(style) if self._cues else style
         seq, feeling = self._feeling
         if feeling and seq == self._seq:
             style = replace(style or Style(), feeling=feeling)
+        dseq, plan = self._delivery
+        if plan is not None and dseq == self._seq:
+            style = prism.apply_to(style or Style(), plan)  # type: ignore[assignment]
         return style
+
+    def _plan_delivery(self, payload: dict[str, Any]) -> None:
+        """PRISM Manager check plus Vocalizer, once the reply's predicted emotion arrives."""
+        state = self._cues.state if self._cues is not None else None
+        decision = prism.align(payload.get("user") or "neutral", payload.get("reply") or "neutral",
+                               payload.get("intensity"), state)
+        if decision.fixes:
+            self._event("alignment_fix", predicted=payload.get("reply"), intensity=payload.get("intensity"),
+                        reply=decision.reply, fixed_intensity=decision.intensity, fixes=list(decision.fixes))
+        plan = prism.vocalize(decision.reply, decision.intensity, state)
+        self._feeling = (self._seq, plan.feeling)
+        self._delivery = (self._seq, plan)
+        self._event("delivery", **plan.as_dict())
 
     def _on_service_event(self, kind: str, payload: dict[str, Any]) -> None:
         sid = payload.get("session_id")
@@ -666,7 +724,10 @@ class CascadeAgent:
     def _handle_service_event(self, kind: str, payload: dict[str, Any]) -> None:
         if kind == "tone":
             self._feeling = (self._seq, payload.get("reply"))
-            self._event("tone", user=payload.get("user"), reply=payload.get("reply"))
+            self._event("tone", user=payload.get("user"), reply=payload.get("reply"),
+                        intensity=payload.get("intensity"))
+            if self.config.prism:
+                self._plan_delivery(payload)
             return
         if kind == "say" and self.config.stream_answers:
             self._say(payload)
@@ -693,6 +754,9 @@ class CascadeAgent:
                 self._event("preface_skipped", text=text)
                 return
         segs = self._said[seq]
+        dseq, plan = self._delivery
+        if plan is not None and dseq == seq:
+            text = prism.shape_text(text, plan, headline=not segs)
         seg = self.speaker.open("answer", text, turn=int(payload.get("revision") or 0))
         segs.append(seg)
         self._event("say", text=text)
