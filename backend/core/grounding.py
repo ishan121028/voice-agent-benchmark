@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
+from typing import Callable
 
 from pydantic import BaseModel, Field
 
@@ -119,3 +120,45 @@ def check_answer(text: str, evidence: dict[str, Evidence]) -> GroundingReport:
         cited_ids=list(dict.fromkeys(cited_all)),
         spoken_text=strip_citations(text),
     )
+
+
+class SentenceGate:
+    """Releases a streamed answer one grounded sentence at a time.
+
+    A sentence is released only once the next one has begun (so trailing citations are attached) or the stream
+    ends. Each released sentence is checked on its own; the first failure closes the gate for the rest of the
+    stream, so nothing unverified is ever spoken. `spoken` keeps the raw (cited) text of what was released.
+    """
+
+    def __init__(self, evidence: dict[str, Evidence], say: Callable[[str], None]) -> None:
+        self.evidence, self.say = evidence, say
+        self.spoken: list[str] = []
+        self.failed = False
+        self.errors: list[str] = []
+        self._buffer = ""
+
+    def feed(self, delta: str) -> None:
+        self._buffer += delta
+        parts = _sentences(self._buffer)
+        if len(parts) < 2:
+            return
+        for sentence in parts[:-1]:
+            self._release(sentence)
+        # Keep the unfinished tail verbatim, including its leading whitespace position.
+        self._buffer = self._buffer[self._buffer.rindex(parts[-1]):]
+
+    def finish(self) -> None:
+        for sentence in _sentences(self._buffer):
+            self._release(sentence)
+        self._buffer = ""
+
+    def _release(self, sentence: str) -> None:
+        if self.failed:
+            return
+        report = check_answer(sentence, self.evidence)
+        if not report.ok:
+            self.failed, self.errors = True, report.errors
+            return
+        self.spoken.append(sentence)
+        if report.spoken_text:
+            self.say(report.spoken_text)

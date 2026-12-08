@@ -17,7 +17,9 @@ from backend.core.llm import LLMResponse, ReasoningLLM
 from backend.core.service import ResearchService
 from backend.core.turns import classify_utterance
 
+from .audio import rms_db
 from .clock import Clock
+from .cues import Cues, TurnLevel, VoiceCues
 from .endpoint import SemanticEndpoint, SilenceEndpoint, looks_complete
 from .playback import Segment, Speaker, TextEvent
 from .prosody import restates, split_sentences, style_for
@@ -27,7 +29,7 @@ from .vad import EnergyVAD, SpeechTracker
 
 log = logging.getLogger(__name__)
 
-ServiceFactory = Callable[[Callable[[str, dict[str, Any]], None]], ResearchService]
+ServiceFactory = Callable[..., ResearchService]  # (on_event, stream=False)
 
 
 @dataclass(frozen=True)
@@ -48,8 +50,13 @@ class CascadeConfig:
     tts_mode: Literal["full", "stream", "sentences"] = "stream"
     lookahead_sentences: int = 2
     ack: bool = False
+    # A "still working" line, only after this much silence while a reply is pending. Each phrase is used at
+    # most once per session; production agents (e.g. Vapi's request-response-delayed) do the same.
     filler_after_ms: int | None = None
-    filler_text: str = "One moment."
+    fillers: tuple[str, ...] = ("Still checking, bear with me.", "Nearly there.", "Just a little longer.")
+    # Speak the LLM's answer sentence by sentence as it streams, each one grounding-checked before release.
+    stream_answers: bool = False
+    voice_cues: bool = False  # pace/loudness/frustration cues into the LLM context and TTS delivery
     prosody: bool = False
     agent_backchannel: bool = False
     backchannel_text: str = "Mm-hmm."
@@ -69,7 +76,9 @@ ENHANCED = CascadeConfig(
     echo_guard_db=10.0,
     tts_mode="sentences",
     ack=True,
-    filler_after_ms=600,
+    filler_after_ms=3000,
+    stream_answers=True,
+    voice_cues=True,
     prosody=True,
     agent_backchannel=True,
     truncate_history=True,
@@ -79,15 +88,28 @@ PRESETS = {"baseline": BASELINE, "enhanced": ENHANCED}
 
 
 class DelayedLLM:
-    """Adds a fixed per-call latency (on the session clock) to an offline LLM, to mimic network time."""
+    """Wraps an offline LLM with network time on the session clock: `delay_ms` to the first token, then
+    `chars_per_s` of generation. Streams content to `on_text` in small chunks when asked."""
 
-    def __init__(self, inner: ReasoningLLM, clock: Clock, delay_ms: float = 250.0) -> None:
-        self.inner, self.clock, self.delay_ms = inner, clock, delay_ms
+    streams = True
+
+    def __init__(self, inner: ReasoningLLM, clock: Clock, delay_ms: float = 250.0, chars_per_s: float = 300.0) -> None:
+        self.inner, self.clock, self.delay_ms, self.chars_per_s = inner, clock, delay_ms, chars_per_s
         self.model = inner.model
 
-    async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+    async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                       on_text: Callable[[str], None] | None = None) -> LLMResponse:
         await self.clock.sleep_ms(self.delay_ms)
-        return await self.inner.complete(messages, tools)
+        resp = await self.inner.complete(messages, tools)
+        text = resp.content or ""
+        if on_text is None:
+            await self.clock.sleep_ms(1000 * len(text) / self.chars_per_s)
+            return resp
+        for i in range(0, len(text), 20):
+            chunk = text[i:i + 20]
+            await self.clock.sleep_ms(1000 * len(chunk) / self.chars_per_s)
+            on_text(chunk)
+        return resp.model_copy(update={"first_token_ms": self.delay_ms})
 
 
 @dataclass
@@ -102,7 +124,8 @@ class CascadeAgent:
                  clock: Clock, session_id: str = "voice") -> None:
         self.config, self.name = config, config.name
         self.clock, self.stt, self.tts, self.session_id = clock, stt, tts, session_id
-        self.service = service_factory(self._on_service_event)
+        self.service = (service_factory(self._on_service_event, stream=True) if config.stream_answers
+                        else service_factory(self._on_service_event))
         self.speaker = Speaker()
         self.vad = EnergyVAD(config.vad_threshold_db, config.echo_guard_db)
         self.endpoint = (SemanticEndpoint(config.probe_silence_ms, config.max_silence_ms)
@@ -131,16 +154,24 @@ class CascadeAgent:
         self._ack_said: tuple[int, str] = (-1, "")  # (seq, text) of the latest ack
         self._truncations: list[asyncio.Task] = []  # history edits that must land before the next graph run
         self._now = 0.0
+        self._cue_model = VoiceCues()
+        self._level = TurnLevel()
+        self._cues: Cues | None = None  # cues of the turn being answered
+        self._last_queued_ms = 0.0  # when agent audio was last queued
+        self._fillers_left = list(config.fillers)
+        self._said: dict[int, list[Segment]] = {}  # streamed sentences per response sequence
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         await self.stt.start()
         await self.tts.start()
-        for text, kind in ((self.config.filler_text, "filler"), (self.config.backchannel_text, "backchannel")):
-            if (kind == "filler" and self.config.filler_after_ms is not None) or (
-                    kind == "backchannel" and self.config.agent_backchannel):
+        if self.config.agent_backchannel:
+            style = style_for(self.config.backchannel_text, "filler") if self.config.prosody else None
+            self._cache["backchannel"] = await synthesize_all(self.tts, self.config.backchannel_text, style)
+        if self.config.filler_after_ms is not None:
+            for text in self.config.fillers:
                 style = style_for(text, "filler") if self.config.prosody else None
-                self._cache[kind] = await synthesize_all(self.tts, text, style)
+                self._cache[f"filler:{text}"] = await synthesize_all(self.tts, text, style)
 
     async def stop(self) -> None:
         for t in list(self._tasks):
@@ -211,6 +242,8 @@ class CascadeAgent:
         voiced = self.vad.is_speech(frame, self.speaker.playback_db)
         self._preroll.append((frame, t_ms))
         tr = self._tracker
+        if voiced and self.config.voice_cues:
+            self._level.add(rms_db(frame))
         if not tr.in_speech:
             if tr.update(voiced):
                 self._on_onset(t_ms)
@@ -239,6 +272,7 @@ class CascadeAgent:
     # ------------------------------------------------------------------ user turn
     def _on_onset(self, t_ms: float) -> None:
         self._commits, self._probe_text, self._probing = [], None, False
+        self._level = TurnLevel()
         self._gen += 1
         self._barge = self.busy
         self._event("user_onset", barge=self._barge)
@@ -299,13 +333,15 @@ class CascadeAgent:
         if self._stt_open:
             self._commit()
         commits, barge = list(self._commits), self._barge
+        voiced_ms, mean_db = self._tracker.speech_ms, self._level.mean_db
         self._tracker.reset()
         self._barge, self._probing, self._probe_text = False, False, None
         self._commits = []
         self._event("turn_end", barge=barge)
-        self._spawn(self._finish_turn(commits, barge), "finish_turn")
+        self._spawn(self._finish_turn(commits, barge, voiced_ms, mean_db), "finish_turn")
 
-    async def _finish_turn(self, commits: list[asyncio.Task[str]], barge: bool) -> None:
+    async def _finish_turn(self, commits: list[asyncio.Task[str]], barge: bool, voiced_ms: float = 0.0,
+                           mean_db: float | None = None) -> None:
         texts = await asyncio.gather(*commits, return_exceptions=True)
         text = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
         kind = classify_utterance(text)
@@ -318,10 +354,15 @@ class CascadeAgent:
             self._interrupt(self._now, reason="substantive")
         if kind == "empty":
             return
+        cues = None
+        if self.config.voice_cues and kind == "substantive":
+            cues = self._cue_model.describe(text, voiced_ms, mean_db, interrupted=barge)
+            self._event("voice_cues", labels=cues.labels, mood=cues.mood)
         self._seq += 1
+        self._cues = cues
         if self._respond_task is not None and not self._respond_task.done():
             self._respond_task.cancel()
-        self._respond_task = self._spawn(self._respond(self._seq, text), "respond")
+        self._respond_task = self._spawn(self._respond(self._seq, text, cues.text if cues else None), "respond")
 
     def _interrupt(self, t_ms: float, *, reason: str) -> None:
         self._seq += 1  # anything still in flight is now stale
@@ -342,25 +383,65 @@ class CascadeAgent:
         self._event("history_truncated", revision=rev, heard=heard)
 
     # ------------------------------------------------------------------ response
+    def _style(self, text: str, kind: str) -> Style | None:
+        style = style_for(text, kind) if self.config.prosody else None
+        return self._cues.apply(style) if self._cues else style
+
     def _on_service_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "say" and self.config.stream_answers:
+            self._say(payload)
+            return
         if kind != "ack" or not self.config.ack or self._spoke_seq == self._seq:
             return
         seq = self._seq
-        self._spoke_seq = seq
+        self._spoke_seq, self._last_queued_ms = seq, self._now
         self._ack_said = (seq, payload.get("text", ""))
         seg = self.speaker.open("ack", payload.get("text", ""))
-        self._spawn(self._stream_into(seg, seq, Style(speed=1.05, emotion="content") if self.config.prosody else None),
-                    "ack")
+        style = Style(speed=1.05, emotion="content") if self.config.prosody else None
+        self._spawn(self._stream_into(seg, seq, self._cues.apply(style) if self._cues else style), "ack")
+
+    def _say(self, payload: dict[str, Any]) -> None:
+        """One grounded sentence of a streaming reply: queue it now, synthesize with bounded lookahead."""
+        seq, text = self._seq, payload.get("text", "")
+        if not text:
+            return
+        self._spoke_seq, self._last_queued_ms = seq, self._now
+        if seq not in self._said:
+            self._said = {seq: []}  # only the current reply's sentences matter
+            if (self.config.skip_restated_preface and self._ack_said[0] == seq
+                    and restates(text, self._ack_said[1])):
+                self._event("preface_skipped", text=text)
+                return
+        segs = self._said[seq]
+        seg = self.speaker.open("answer", text, turn=int(payload.get("revision") or 0))
+        segs.append(seg)
+        self._event("say", text=text)
+        self._spawn(self._synthesize_said(seg, seq, segs, len(segs) - 1), "say")
+
+    async def _synthesize_said(self, seg: Segment, seq: int, segs: list[Segment], index: int) -> None:
+        ahead = index - self.config.lookahead_sentences
+        while ahead >= 0 and segs[ahead].start_ms is None and not segs[ahead].interrupted and seq == self._seq:
+            await self.clock.sleep_ms(20)
+        if seq != self._seq:
+            self.speaker.close(seg)
+            return
+        await self._stream_into(seg, seq, self._style(seg.text, "answer"))
 
     async def _filler(self, seq: int) -> None:
-        assert self.config.filler_after_ms is not None
-        await self.clock.sleep_ms(self.config.filler_after_ms)
-        if seq == self._seq and self._spoke_seq != seq and "filler" in self._cache:
-            self._spoke_seq = seq
-            self.speaker.play("filler", self.config.filler_text, self._cache["filler"])
-            self._event("filler")
+        after = self.config.filler_after_ms
+        assert after is not None
+        await self.clock.sleep_ms(after)
+        while seq == self._seq and self._fillers_left:
+            if not self.speaker.holding_floor and self._now - self._last_queued_ms >= after:
+                text = self._fillers_left.pop(0)
+                self._spoke_seq, self._last_queued_ms = seq, self._now
+                self.speaker.play("filler", text, self._cache[f"filler:{text}"])
+                self._event("filler", text=text)
+                return
+            await self.clock.sleep_ms(100)
 
-    async def _respond(self, seq: int, text: str) -> None:
+    async def _respond(self, seq: int, text: str, voice_cues: str | None = None) -> None:
+        self._last_queued_ms = self._now
         filler = None
         if self.config.filler_after_ms is not None:
             filler = self._spawn(self._filler(seq), "filler")
@@ -368,7 +449,7 @@ class CascadeAgent:
             if self._truncations:
                 pending, self._truncations = self._truncations, []
                 await asyncio.wait(pending)  # unlike gather, a cancelled wait leaves the edits running
-            resp = await self.service.handle_utterance(self.session_id, text)
+            resp = await self.service.handle_utterance(self.session_id, text, voice_cues=voice_cues)
         finally:
             if filler is not None:
                 filler.cancel()
@@ -378,16 +459,19 @@ class CascadeAgent:
         status = resp.get("status", "answer")
         kind = status if status in ("answer", "question", "info") else "answer"
         spoken = resp.get("spoken_text") or resp.get("text", "")
-        self._event("response", status=status, revision=resp.get("revision"), text=spoken)
+        self._event("response", status=status, revision=resp.get("revision"), text=spoken,
+                    streamed=bool(resp.get("already_spoken")), source=resp.get("source"))
+        if resp.get("already_spoken") and self.config.stream_answers:
+            return  # every sentence was voiced as it streamed
         self._spoke_seq = seq
         rev = int(resp.get("revision") or 0)
         if self.config.tts_mode == "stream":
             seg = self.speaker.open(kind, spoken, turn=rev)
-            await self._stream_into(seg, seq, style_for(spoken, kind) if self.config.prosody else None)
+            await self._stream_into(seg, seq, self._style(spoken, kind))
             return
         if self.config.tts_mode == "full":
             seg = self.speaker.open(kind, spoken, turn=rev)
-            style = style_for(spoken, kind) if self.config.prosody else None
+            style = self._style(spoken, kind)
             try:
                 pcm = await synthesize_all(self.tts, spoken, style)
                 if seq == self._seq:
@@ -411,7 +495,7 @@ class CascadeAgent:
                 return
             seg = self.speaker.open(kind, sentence, turn=rev)
             segs.append(seg)
-            await self._stream_into(seg, seq, style_for(sentence, kind) if self.config.prosody else None)
+            await self._stream_into(seg, seq, self._style(sentence, kind))
 
     async def _stream_into(self, seg: Segment, seq: int, style: Style | None) -> None:
         try:

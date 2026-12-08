@@ -27,6 +27,7 @@ class Style:
     speed: float | None = None  # 0.6-1.5
     emotion: str | None = None  # neutral | calm | content | sad | angry ...
     volume: float | None = None  # 0.5-2.0
+    tone: str | None = None  # free-text delivery note for instruction-following TTS (OpenAI), e.g. "calm, reassuring"
 
     def generation_config(self) -> dict[str, Any]:
         return {k: v for k, v in (("speed", self.speed), ("emotion", self.emotion), ("volume", self.volume))
@@ -216,6 +217,8 @@ class OpenAITTS:
                          "Speak a little slower." if style.speed < 0.95 else "")
         if style and style.emotion:
             parts.append(f"Tone: {style.emotion}.")
+        if style and style.tone:
+            parts.append(f"Delivery: {style.tone}.")
         return " ".join(p for p in parts if p)
 
     async def stream(self, text: str, style: Style | None = None) -> AsyncIterator[bytes]:

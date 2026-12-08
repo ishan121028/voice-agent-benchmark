@@ -29,6 +29,7 @@ class ResearchService:
         job_timeout_s: float = 5.0,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         market: MarketProvider | None = None,
+        stream: bool = False,
     ) -> None:
         if market is None and DEFAULT_MARKET.exists():
             market = FixtureMarket(today=today)
@@ -36,7 +37,7 @@ class ResearchService:
         self.jobs = JobManager(self.tracer, timeout_s=job_timeout_s)
         self.graph = build_workflow(
             WorkflowDeps(llm=llm, tools=build_tools(provider, market), jobs=self.jobs, tracer=self.tracer, today=today,
-                         on_event=on_event or (lambda _t, _p: None)),
+                         on_event=on_event or (lambda _t, _p: None), stream=stream),
             checkpointer=checkpointer or InMemorySaver(),
         )
         self._turns: dict[str, asyncio.Task] = {}
@@ -45,7 +46,7 @@ class ResearchService:
     def _config(self, session_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": session_id}}
 
-    async def handle_utterance(self, session_id: str, text: str) -> dict[str, Any] | None:
+    async def handle_utterance(self, session_id: str, text: str, *, voice_cues: str | None = None) -> dict[str, Any] | None:
         """Handle one finalized user utterance. Returns the response, or None if it was a backchannel
         or the turn was superseded by a newer utterance before it finished."""
         last = self._last_response.get(session_id)
@@ -63,7 +64,7 @@ class ResearchService:
             previous.cancel()
             await asyncio.gather(previous, return_exceptions=True)
 
-        task = asyncio.create_task(self._run_turn(session_id, revision, text))
+        task = asyncio.create_task(self._run_turn(session_id, revision, text, voice_cues))
         self._turns[session_id] = task
         try:
             return await task
@@ -72,10 +73,11 @@ class ResearchService:
                 return None
             raise
 
-    async def _run_turn(self, session_id: str, revision: int, text: str) -> dict[str, Any] | None:
+    async def _run_turn(self, session_id: str, revision: int, text: str,
+                        voice_cues: str | None = None) -> dict[str, Any] | None:
         try:
             out = await self.graph.ainvoke(
-                {"session_id": session_id, "revision": revision, "user_text": text}, self._config(session_id)
+                {"session_id": session_id, "revision": revision, "user_text": text, "voice_cues": voice_cues}, self._config(session_id)
             )
         except StaleJobError:
             self.tracer.emit("turn_superseded", session_id=session_id, revision=revision)

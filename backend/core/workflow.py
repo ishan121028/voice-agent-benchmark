@@ -16,7 +16,7 @@ from langgraph.types import Command
 
 from .answers import compose_comparison, compose_from_evidence, pick_comparable
 from .evidence import Evidence
-from .grounding import check_answer
+from .grounding import CITATION, SentenceGate, check_answer
 from .jobs import JobFailedError, JobManager
 from .llm import SYSTEM_PROMPT, VALIDATOR_PREFIX, ReasoningLLM, ToolCall
 from .policy import Rejection, validate_tool_call
@@ -43,6 +43,10 @@ class ResearchState(TypedDict, total=False):
     tool_calls: int
     answer_attempts: int
     response: dict[str, Any] | None
+    voice_cues: str | None  # how the user sounded this turn, e.g. "speaking fast; sounds frustrated"
+    preamble_spoken: bool  # a streamed tool-call preamble was voiced this turn
+    streamed: list[str] | None  # sentences of the latest draft already voiced (streaming only)
+    stream_failed: bool  # the latest draft had a sentence that failed grounding mid-stream
 
 
 @dataclass
@@ -53,6 +57,8 @@ class WorkflowDeps:
     tracer: Tracer
     today: date
     on_event: Callable[[str, dict[str, Any]], None] = field(default=lambda _t, _p: None)
+    # Stream drafts sentence by sentence through a grounding gate, emitting ("say", {revision, text}) events.
+    stream: bool = False
 
 
 def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
@@ -75,11 +81,15 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             "response": None, "phase": transition({**state, "phase": None}, "RESOLVE_COMPANY"),
             "resolved": state.get("resolved", {}), "evidence": state.get("evidence", {}),
             "stale_ids": state.get("stale_ids", []), "company": state.get("company"),
+            "voice_cues": state.get("voice_cues"), "preamble_spoken": False, "streamed": None, "stream_failed": False,
         }
 
     def context_message(state: ResearchState) -> dict[str, str]:
         resolved = ", ".join(f"{t} ({c['name']})" for t, c in state["resolved"].items()) or "none"
-        return {"role": "system", "content": f"Today's date: {deps.today.isoformat()}. Companies resolved this session: {resolved}."}
+        content = f"Today's date: {deps.today.isoformat()}. Companies resolved this session: {resolved}."
+        if state.get("voice_cues"):
+            content += f" How the user sounded this turn: {state['voice_cues']}."
+        return {"role": "system", "content": content}
 
     async def reason(state: ResearchState) -> Command:
         if state["llm_calls"] >= MAX_LLM_CALLS_PER_TURN:
@@ -91,8 +101,21 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             *({"role": m["role"], "content": m["content"]} for m in state["history"]),
             *state["scratch"],
         ]
-        resp = await deps.llm.complete(messages, tool_schemas)
+        gate = None
+        if deps.stream:
+            known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
+            gate = SentenceGate(known, lambda text: deps.on_event("say", {"revision": state["revision"], "text": text}))
+            if getattr(deps.llm, "streams", False):
+                resp = await deps.llm.complete(messages, tool_schemas, on_text=gate.feed)
+            else:
+                resp = await deps.llm.complete(messages, tool_schemas)
+                gate.feed(resp.content or "")
+            gate.finish()
+        else:
+            resp = await deps.llm.complete(messages, tool_schemas)
         emit(state, "llm_call", model=resp.model, latency_ms=round(resp.latency_ms, 1), usage=resp.usage,
+             first_token_ms=None if resp.first_token_ms is None else round(resp.first_token_ms, 1),
+             streamed=None if gate is None else len(gate.spoken),
              tool_calls=[{"name": c.name, "arguments": c.arguments} for c in resp.tool_calls], draft=resp.content)
         assistant: dict[str, Any] = {"role": "assistant", "content": resp.content}
         if resp.tool_calls:
@@ -100,7 +123,12 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                 for c in resp.tool_calls
             ]
-        update = {"scratch": [*state["scratch"], assistant], "llm_calls": state["llm_calls"] + 1}
+        update: dict[str, Any] = {"scratch": [*state["scratch"], assistant], "llm_calls": state["llm_calls"] + 1}
+        if gate is not None:
+            if resp.tool_calls:
+                update["preamble_spoken"] = state.get("preamble_spoken", False) or bool(gate.spoken)
+            else:
+                update["streamed"], update["stream_failed"] = gate.spoken, gate.failed
         if resp.tool_calls:
             return Command(goto="tools", update=update)
         if not (resp.content or "").strip():
@@ -129,7 +157,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 continue
             emit(state, "tool_proposal", tool=call.name, arguments=checked.model_dump(), validation="ok")
             spec = deps.tools[call.name]
-            if spec.ack:
+            if spec.ack and not state.get("preamble_spoken"):
                 names = [resolved[t]["name"].rstrip(".") for t in getattr(checked, "tickers", None) or [getattr(checked, "ticker", "")]
                          if t in resolved]
                 if names:
@@ -167,6 +195,18 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
     def check_draft(state: ResearchState) -> Command:
         draft = state["scratch"][-1]["content"]
         known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
+        streamed = state.get("streamed")
+        if streamed is not None and (not state.get("stream_failed") or any(CITATION.search(x) for x in streamed)):
+            # Already voiced. If grounding failed mid-stream, the answer ends at the last verified sentence.
+            text = " ".join(streamed)
+            report = check_answer(text, known)
+            partial = bool(state.get("stream_failed"))
+            emit(state, "grounding_check", ok=report.ok, errors=report.errors, cited_ids=report.cited_ids,
+                 streamed=True, truncated=partial)
+            return Command(goto="respond", update={"response": {
+                "text": text, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids,
+                "source": "llm_partial" if partial else "llm", "already_spoken": True,
+            }})
         report = check_answer(draft, known)
         emit(state, "grounding_check", ok=report.ok, errors=report.errors, cited_ids=report.cited_ids)
         if report.ok:

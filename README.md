@@ -41,12 +41,14 @@ Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 - **Semantic endpointing**: a short silence probe, then an early STT commit. A transcript that sounds unfinished ("about…", "and") waits for more speech, up to 1.5 s.
 - **Gated barge-in**: playback is ducked by 12 dB on speech onset. Backchannels ("mm-hmm", under 700 ms) resume playback; real interruptions flush it.
 - **Echo guard**: the VAD threshold follows the agent's own playback level, so it doesn't interrupt itself.
-- **Latency hiding**: a spoken acknowledgement from the workflow's ack event, a filler after 600 ms of silence, and sentence-level TTS with two sentences of lookahead. An opening sentence that repeats the acknowledgement is dropped.
+- **Tool-call preambles, not canned fillers**: the LLM writes a short, varied spoken preamble alongside its first tool call ("Sure, pulling up Nvidia's numbers"), the pattern OpenAI Realtime recommends. If the model omits one, the workflow's template acknowledgement is spoken instead. A "still working" line plays only after 3 s of silence, and each phrase is used at most once per session.
+- **Streamed, grounded answers**: LLM tokens stream through a per-sentence grounding gate (`SentenceGate`). Each sentence is spoken as soon as it is complete and verified, and the gate closes at the first unverified sentence, so speech starts before the full answer is generated. Sentence-level TTS keeps two sentences of lookahead. An opening sentence that repeats the acknowledgement is dropped.
+- **Voice cues** (`backend/voice/cues.py`): speaking rate, loudness against the user's earlier turns, interruptions, and frustrated or hesitant wording are passed to the LLM ("How the user sounded…") and to TTS as a delivery tone (gpt-4o-mini-tts `instructions`).
 - **Prosody**: per-sentence speed and emotion (slower for figures, calmer for caveats) via Cartesia `generation_config`.
 - **Agent backchannels**: "mm-hmm" during long user turns.
 - **History truncation**: after an interruption, the assistant's history keeps only the words actually heard.
 
-Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must run on a simulated clock for deterministic tests. No smart-turn ONNX model, because the text-based semantic probe needs no extra model. No speculative LLM start. The baseline streams TTS so it is a fair comparison, not a straw man; `tts_mode="full"` is still available.
+Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must run on a simulated clock for deterministic tests. No smart-turn ONNX model, because the text-based semantic probe needs no extra model. No speculative LLM start yet (see the research doc's next steps). The simulated LLM now charges generation time (300 chars/s), so offline answer latencies are higher than in earlier runs, and the first live results below predate streaming. The baseline streams TTS so it is a fair comparison, not a straw man; `tts_mode="full"` is still available.
 
 ### Scenarios and metrics
 
@@ -63,8 +65,8 @@ Latest offline run (simulated providers; this checks the plumbing and the expect
 
 | Metric | baseline | enhanced | gpt_live (simulator) |
 |---|---|---|---|
-| First audio p50 (ms) | 1960 | 1180 | 500 |
-| Answer p50 (ms) | 5430 | 4027 | 4994 |
+| First audio p50 (ms) | 4300 | 1180 | 500 |
+| Answer p50 (ms) | 7790 | 4387 | 7274 |
 | Content OK | 10/11 (echo) | 11/11 | 11/11 |
 | Cut user off on a pause | yes | no | yes |
 | Stopped on a backchannel | yes | no | yes |

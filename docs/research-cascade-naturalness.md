@@ -76,6 +76,25 @@ No single verified cascade-vs-end-to-end head-to-head was found. Across sources:
 | 7 | Paralinguistic annotation (emotion2vec, speaking rate) in the prompt | Medium | Medium | Later |
 | 8 | Full-Duplex-Bench-style harness on replay audio | Required to prove 1–7 | Low (replay) | 4 |
 
+## Production practices
+
+How shipping voice stacks avoid the canned "One moment" and hide latency:
+
+- **Model-written tool preambles.** OpenAI's Realtime prompting guide asks the model to say one short, *varied* sentence before a tool call ("VARY YOUR RESPONSES"), instead of a fixed filler. Implemented: LLM preamble in the tool-call message, with the template ack as a fallback.
+- **Delayed "still working" messages.** Vapi's `request-start` and `request-response-delayed` messages are spoken only past a timing threshold. Implemented: a non-repeating line after 3 s of silence.
+- **Streaming everything.** LLM tokens go to TTS clause by clause (Pipecat, LiveKit). Implemented with a grounding gate per sentence.
+- **Preemptive generation.** LiveKit `preemptive_generation` starts the LLM on the interim transcript and discards it if the final differs; its turn delays are 0.5/3.0 s, or 0.3/2.5 s with the turn detector. *Not implemented yet.*
+- **Learned end of turn.** Pipecat Smart Turn v3 and the LiveKit turn detector. We use a text probe; *Smart Turn is a next step.*
+- **Backchannels.** Retell exposes backchannel frequency and words. Implemented as rate-limited "mm-hmm".
+- **Expressive TTS.** gpt-4o-mini-tts `instructions`, Cartesia emotion tags, ElevenLabs v3 audio tags. Implemented: per-sentence speed and emotion plus a mood-driven tone.
+- **Paralinguistics.** Production stacks mostly drop them; research uses emotion2vec (arXiv 2312.15185). Implemented: cheap heuristic cues (rate, loudness, interruption, wording). emotion2vec is a drop-in upgrade.
+
+Recent research for further TTFT cuts (next steps):
+
+- **RelayS2S** (arXiv 2603.23346): a small speech-to-speech model speaks a fast prefix while the cascade generates the rest; it reports P90 first audio of about 81 ms against about 1 s.
+- **LTS-VoiceAgent** (arXiv 2601.19952): listen while thinking, with incremental reasoning on partial input.
+- **SpeakStream** (arXiv 2505.19206): TTS that streams on incremental text.
+
 ## Metrics
 
 - Gap from user end-of-turn to first agent audio (p50 and p95).

@@ -35,12 +35,12 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
     """`market` is a MarketProvider for share prices; None means the frozen price snapshot."""
     timings = timings or FakeTimings()
 
-    def service_factory(on_event: Callable[[str, dict[str, Any]], None]) -> ResearchService:
+    def service_factory(on_event: Callable[[str, dict[str, Any]], None], stream: bool = False) -> ResearchService:
         provider = FixtureProvider(snapshot)
         llm = (OpenAIChatLLM() if providers.llm == "openai"
                else DelayedLLM(RuleBasedLLM(), clock, timings.llm_delay_ms))
         return ResearchService(llm, provider, today=provider.today, tracer=Tracer(trace_path),
-                               on_event=on_event, job_timeout_s=15.0, market=market)
+                               on_event=on_event, job_timeout_s=15.0, market=market, stream=stream)
 
     if arm in ("baseline", "enhanced"):
         stt = (OpenAIRealtimeSTT() if providers.stt == "openai"

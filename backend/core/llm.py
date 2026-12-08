@@ -27,7 +27,15 @@ Tools:
 - explain_metric: plain definition of a financial term.
 - get_quote: latest daily close, change from the previous close, volume, day range and 52-week range.
 - get_price_history: share-price return, high, low and average volume over the last N trading days (week 5, month 21, three months 63, year 252).
-Call independent tools in parallel when you can. Answer in at most 90 words of plain, conversational sentences. No lists, markdown or symbols other than $ and %.
+Call independent tools in parallel when you can.
+
+Speaking style:
+- On your first tool call of a turn, put one short spoken preamble (at most eight words) in the same message, in plain words about what the user asked, e.g. "Sure, pulling up Nvidia's numbers." Later tool calls in the same turn get no text. Never mention tickers, tools or lookups, never ask for confirmation in a preamble, and vary the wording; never say "one moment", "please hold" or "great question". No figures in the preamble, and don't repeat it in the answer.
+- When the user names a company, call the tools straight away; only ask which company when resolve_company says it is ambiguous or unknown.
+- Lead the answer with the headline in a short first sentence, then add detail.
+- A system message may describe how the user sounded (pace, loudness, frustration, hesitation, interrupting). Adapt to it without mentioning it: rushed or interrupting means the shortest useful answer; frustrated means acknowledge briefly and get to the point; hesitant means be warm and offer to clarify. Cues never change the facts.
+
+Answer in at most 90 words of plain, conversational sentences. No lists, markdown or symbols other than $ and %.
 
 Grounding rules:
 - Every sentence that contains a figure or a date must end with the exact evidence ID(s) in square brackets, e.g. "Revenue was $215.9 billion [NVDA-revenue-A-2026-01-25]." or "It closed at $150.57, down 0.8% [NVDA-close-D-2026-12-03, NVDA-change_pct-D-2026-12-03]." This applies to share prices and calculated figures too.
@@ -51,9 +59,15 @@ class LLMResponse(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage: dict[str, int] = Field(default_factory=dict)
     latency_ms: float = 0.0
+    first_token_ms: float | None = None  # streamed calls: time to the first content token
+
+
+TextSink = Callable[[str], None]
 
 
 class ReasoningLLM(Protocol):
+    """`streams = True` adapters accept `on_text`, called with content deltas as they are generated."""
+
     model: str
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse: ...
@@ -255,19 +269,57 @@ class OpenAIChatLLM:
         self.model = model or os.environ.get("OPENAI_LLM_MODEL", "gpt-4.1-mini")
         self.client = AsyncOpenAI(timeout=timeout_s, max_retries=1)
 
-    async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+    streams = True
+
+    async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+                       on_text: TextSink | None = None) -> LLMResponse:
         started = time.perf_counter()
-        resp = await self.client.chat.completions.create(model=self.model, messages=messages, tools=tools)
-        msg = resp.choices[0].message
-        usage = resp.usage.model_dump(exclude_none=True) if resp.usage else {}
-        return LLMResponse(
-            model=resp.model,
-            content=msg.content,
-            tool_calls=[
-                ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments)
-                for c in (msg.tool_calls or [])
-                if c.type == "function"
-            ],
-            usage={k: v for k, v in usage.items() if isinstance(v, int)},
-            latency_ms=(time.perf_counter() - started) * 1000,
-        )
+        if on_text is None:
+            resp = await self.client.chat.completions.create(model=self.model, messages=messages, tools=tools)
+            msg = resp.choices[0].message
+            usage = resp.usage.model_dump(exclude_none=True) if resp.usage else {}
+            return LLMResponse(
+                model=resp.model,
+                content=msg.content,
+                tool_calls=[
+                    ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments)
+                    for c in (msg.tool_calls or [])
+                    if c.type == "function"
+                ],
+                usage={k: v for k, v in usage.items() if isinstance(v, int)},
+                latency_ms=(time.perf_counter() - started) * 1000,
+            )
+        stream = await self.client.chat.completions.create(
+            model=self.model, messages=messages, tools=tools, stream=True, stream_options={"include_usage": True})
+        return await collect_stream(stream, on_text, started)
+
+
+async def collect_stream(stream: Any, on_text: TextSink, started: float) -> LLMResponse:
+    """Accumulate a Chat Completions stream: content deltas go to `on_text`; tool-call fragments are joined by index."""
+    model, content, usage = "", [], {}
+    calls: dict[int, dict[str, str]] = {}
+    first_ms: float | None = None
+    async for chunk in stream:
+        model = chunk.model or model
+        if chunk.usage:
+            usage = chunk.usage.model_dump(exclude_none=True)
+        for choice in chunk.choices:
+            delta = choice.delta
+            if delta.content:
+                first_ms = first_ms if first_ms is not None else (time.perf_counter() - started) * 1000
+                content.append(delta.content)
+                on_text(delta.content)
+            for tc in delta.tool_calls or []:
+                slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function and tc.function.name:
+                    slot["name"] += tc.function.name
+                if tc.function and tc.function.arguments:
+                    slot["arguments"] += tc.function.arguments
+    return LLMResponse(
+        model=model, content="".join(content) or None,
+        tool_calls=[ToolCall(**calls[i]) for i in sorted(calls) if calls[i]["name"]],
+        usage={k: v for k, v in usage.items() if isinstance(v, int)},
+        latency_ms=(time.perf_counter() - started) * 1000, first_token_ms=first_ms,
+    )
