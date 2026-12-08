@@ -95,6 +95,17 @@ def test_verify_prefix(raw, want):
     assert verify_prefix(raw) == want
 
 
+@pytest.mark.parametrize("raw, want", [
+    ("Okay, Nvidia.", "Nvidia."),  # the opener already said "Okay."
+    ("Right. let's check Apple", "Let's check Apple."),
+    ("AMD it is.", "AMD it is."),
+    ("Okay.", None),  # nothing left to add
+    ("-", None),
+])
+def test_verify_prefix_after_an_opener(raw, want):
+    assert verify_prefix(raw, after="Okay.") == want
+
+
 async def test_smart_turn_is_fused_with_the_text_rule(monkeypatch):
     det = SmartTurnDetector(min_prob=0.15)
     monkeypatch.setattr(det, "probability", lambda audio: 0.05)

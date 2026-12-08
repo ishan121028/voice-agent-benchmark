@@ -74,6 +74,9 @@ class CascadeConfig:
     # RelayS2S-style fast prefix: a small model's few opening words, synthesized during the probe and played
     # the instant the turn ends, while the main pipeline (told an opener was spoken) prepares the answer.
     relay_prefix: bool = False
+    # With relay_prefix: a pre-synthesized acknowledgement word played the instant the turn ends; the prefix
+    # model is told it was said and writes only what follows ("Okay." + "Nvidia, let's see.").
+    instant_openers: tuple[str, ...] = ()
     preroll_ms: int = 200
 
 
@@ -81,6 +84,7 @@ BASELINE = CascadeConfig(name="baseline")
 ENHANCED = CascadeConfig(
     name="enhanced",
     endpoint="semantic",
+    probe_silence_ms=200,  # Pipecat's suggested VAD stop time with Smart Turn; speculation absorbs early probes
     barge_in="gated",
     echo_guard_db=10.0,
     tts_mode="sentences",
@@ -94,6 +98,7 @@ ENHANCED = CascadeConfig(
     skip_restated_preface=True,
     preemptive=True,
     relay_prefix=True,
+    instant_openers=("Okay.", "Right.", "Sure.", "Alright."),
 )
 PRESETS = {"baseline": BASELINE, "enhanced": ENHANCED}
 
@@ -132,10 +137,58 @@ class Ahead:
 
     gen: int
     text: str
+    opener: str | None = None  # the instant opener the prefix was written to follow
     emotion: asyncio.Task | None = None
     prepared: asyncio.Task | None = None  # computes cues, then starts the speculation
     spec: Speculation | None = None
-    prefix: asyncio.Task | None = None  # -> (text, pcm) | None
+    prefix: asyncio.Task | None = None  # -> PrefixAudio | None
+
+
+_PREFIX_STYLE = Style(speed=1.05, emotion="content")
+
+
+@dataclass
+class PrefixAudio:
+    """A relay prefix whose speech may still be synthesizing: it can start playing from the first chunk."""
+
+    text: str
+    chunks: list[bytes] = field(default_factory=list)
+    done: bool = False
+    task: asyncio.Task | None = None
+    _wake: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def push(self, chunk: bytes) -> None:
+        self.chunks.append(chunk)
+        self._wake.set()
+
+    def finish(self) -> None:
+        self.done = True
+        self._wake.set()
+
+    def cancel(self) -> None:
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+
+    async def drain(self) -> Any:
+        i = 0
+        while True:
+            while i < len(self.chunks):
+                yield self.chunks[i]
+                i += 1
+            if self.done:
+                return
+            self._wake.clear()
+            await self._wake.wait()
+
+
+def _cancel_prefix(task: asyncio.Task | None) -> None:
+    """Cancel a prefix task, including speech synthesis it has already handed off."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    elif not task.cancelled() and task.exception() is None and isinstance(task.result(), PrefixAudio):
+        task.result().cancel()
 
 
 @dataclass
@@ -196,6 +249,7 @@ class CascadeAgent:
         self._ahead: Ahead | None = None
         self._held: dict[str, list[tuple[str, dict[str, Any]]]] = {}  # speculative service events, by scratch id
         self._live_scratch: str | None = None  # the adopted speculation whose events are now live
+        self._openers_played = 0
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -208,6 +262,10 @@ class CascadeAgent:
             for text in self.config.fillers:
                 style = style_for(text, "filler") if self.config.prosody else None
                 self._cache[f"filler:{text}"] = await synthesize_all(self.tts, text, style)
+        if self.prefix_model is not None:
+            for text in self.config.instant_openers:
+                self._cache[f"opener:{text}"] = await synthesize_all(self.tts, text, _PREFIX_STYLE
+                                                                     if self.config.prosody else None)
 
     async def stop(self) -> None:
         self._drop_ahead("stopped")
@@ -372,19 +430,18 @@ class CascadeAgent:
         emotion = None
         if self.emotion_model is not None and audio is not None and text:
             emotion = self._spawn(self.emotion_model.classify(audio), "emotion")
-        verdict = await self.turn_detector.verdict(text, audio)
-        if gen != self._gen:
-            if emotion is not None:
-                emotion.cancel()
-            return
-        self._probe_gen, self._probe_text, self._probing = gen, text, False
-        self._probe_complete = verdict.complete
-        self._event("probe", text=text, complete=verdict.complete, turn_prob=verdict.probability)
         cfg = self.config
+        # The prefix and speculation don't depend on the verdict, so they run while the turn model thinks.
         if text and (cfg.preemptive or self.prefix_model is not None):
             self._start_ahead(gen, text, emotion)
         elif emotion is not None:
             self._ahead = Ahead(gen, text, emotion=emotion)
+        verdict = await self.turn_detector.verdict(text, audio)
+        if gen != self._gen:
+            return  # the stale ahead is dropped by the next probe or end of turn
+        self._probe_gen, self._probe_text, self._probing = gen, text, False
+        self._probe_complete = verdict.complete
+        self._event("probe", text=text, complete=verdict.complete, turn_prob=verdict.probability)
         if (cfg.agent_backchannel and not self.busy and text and not verdict.complete
                 and self._tracker.speech_ms >= cfg.backchannel_min_user_ms
                 and self._tracker.silence_ms >= cfg.backchannel_after_silence_ms
@@ -405,7 +462,8 @@ class CascadeAgent:
         if self.config.preemptive:
             ahead.prepared = self._spawn(self._speculate(ahead, voiced_ms, mean_db), "speculate")
         if self.prefix_model is not None:
-            ahead.prefix = self._spawn(self._make_prefix(text), "prefix")
+            ahead.opener = self._next_opener()
+            ahead.prefix = self._spawn(self._make_prefix(text, ahead.opener), "prefix")
 
     async def _speculate(self, ahead: Ahead, voiced_ms: float, mean_db: float | None) -> None:
         cues = None
@@ -439,9 +497,10 @@ class CascadeAgent:
             self._cancel_ahead(ahead, reason)
 
     def _cancel_ahead(self, ahead: Ahead, reason: str) -> None:
-        for task in (ahead.prepared, ahead.prefix, ahead.emotion):
+        for task in (ahead.prepared, ahead.emotion):
             if task is not None and not task.done():
                 task.cancel()
+        _cancel_prefix(ahead.prefix)
         if ahead.spec is not None:
             self._discard(ahead.spec, reason)
 
@@ -450,19 +509,36 @@ class CascadeAgent:
         self._event("speculation_discarded", reason=reason)
         self._spawn(self.service.discard(spec), "discard")
 
-    async def _make_prefix(self, text: str) -> tuple[str, bytes] | None:
+    def _next_opener(self) -> str | None:
+        openers = self.config.instant_openers
+        return openers[self._openers_played % len(openers)] if openers else None
+
+    async def _make_prefix(self, text: str, after: str | None = None) -> PrefixAudio | None:
+        """Returns as soon as the prefix text is known; its speech keeps streaming into the result."""
         assert self.prefix_model is not None
         last = next((s.text for s in reversed(self.speaker.history)
                      if s.kind in ("answer", "question", "info") and s.text), None)
         try:
-            prefix = await self.prefix_model.prefix(text, last_agent=last)
-            if not prefix:
-                return None
-            style = Style(speed=1.05, emotion="content") if self.config.prosody else None
-            return prefix, await synthesize_all(self.tts, prefix, style)
+            prefix = await self.prefix_model.prefix(text, last_agent=last, after=after)
         except Exception as exc:  # noqa: BLE001 - a missing prefix only costs latency
             self._event("prefix_failed", error=repr(exc)[:120])
             return None
+        if not prefix:
+            return None
+        audio = PrefixAudio(prefix)
+        style = _PREFIX_STYLE if self.config.prosody else None
+        audio.task = self._spawn(self._synthesize_prefix(audio, style), "prefix_tts")
+        return audio
+
+    async def _synthesize_prefix(self, audio: PrefixAudio, style: Style | None) -> None:
+        try:
+            async with contextlib.aclosing(self.tts.stream(audio.text, style)) as chunks:
+                async for chunk in chunks:
+                    audio.push(chunk)
+        except Exception as exc:  # noqa: BLE001 - a cut-short prefix only costs a few words
+            self._event("prefix_failed", error=repr(exc)[:120])
+        finally:
+            audio.finish()
 
     # ------------------------------------------------------------------ end of turn
     def _end_turn(self, t_ms: float) -> None:
@@ -499,6 +575,14 @@ class CascadeAgent:
             self._interrupt(self._now, reason="substantive")
         if kind == "empty":
             return
+        word = None
+        if self.prefix_model is not None and kind == "substantive":
+            word = ahead.opener if ahead is not None and ahead.prefix is not None else self._next_opener()
+            if word is not None:  # cached audio: plays now, before cues and the prefix are ready
+                self._openers_played += 1
+                self._last_queued_ms = self._now
+                self.speaker.play("ack", word, self._cache[f"opener:{word}"])
+                self._event("instant_opener", text=word)
         cues = None
         if self.config.voice_cues and kind == "substantive":
             emotion_task = ahead.emotion if ahead is not None else None
@@ -517,11 +601,10 @@ class CascadeAgent:
                 spec = None
         prefix = None
         if opener:
-            prefix = ahead.prefix if ahead is not None and ahead.prefix is not None else None
-            if prefix is None:
-                prefix = self._spawn(self._make_prefix(text), "prefix")
-        elif ahead is not None and ahead.prefix is not None:
-            ahead.prefix.cancel()
+            reuse = ahead is not None and ahead.prefix is not None
+            prefix = ahead.prefix if reuse else self._spawn(self._make_prefix(text, word), "prefix")
+        elif ahead is not None:
+            _cancel_prefix(ahead.prefix)
         self._seq += 1
         self._cues = cues
         if self._respond_task is not None and not self._respond_task.done():
@@ -616,17 +699,21 @@ class CascadeAgent:
 
     async def _play_prefix(self, seg: Segment, seq: int, task: asyncio.Task) -> None:
         try:
-            result = await asyncio.gather(task, return_exceptions=True)
-            result = result[0] if not isinstance(result[0], BaseException) else None
-            if seq != self._seq or result is None or self._said.get(seq):
-                if result is not None:
-                    self._event("prefix_dropped", text=result[0])
+            result = (await asyncio.gather(task, return_exceptions=True))[0]
+            audio = result if isinstance(result, PrefixAudio) else None
+            if seq != self._seq or audio is None or self._said.get(seq):
+                if audio is not None:
+                    audio.cancel()
+                    self._event("prefix_dropped", text=audio.text)
                 return  # stale, empty, or the answer already caught up: don't hold it back
-            prefix, pcm = result
-            seg.text = prefix
-            self._ack_said, self._last_queued_ms = (seq, prefix), self._now
-            self.speaker.append(seg, pcm)
-            self._event("prefix", text=prefix)
+            seg.text = audio.text
+            self._ack_said, self._last_queued_ms = (seq, audio.text), self._now
+            self._event("prefix", text=audio.text)
+            async for chunk in audio.drain():
+                if seq != self._seq or seg.interrupted:
+                    audio.cancel()
+                    break
+                self.speaker.append(seg, chunk)
         finally:
             self.speaker.close(seg)
 

@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from backend.voice.cascade import ENHANCED
 from backend.voice.clock import VirtualClock
 from backend.voice.stt import ScriptOracle
 from benchmarks import run as runner
@@ -348,6 +349,10 @@ def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
     assert pause.count("speculation_started") == 2 and "speculation_discarded" in pause
     assert by[("pause_mid_turn", "enhanced")]["turns"][0]["content_ok"]
     log = recs[("simple_question", "enhanced")]["text_log"]
-    assert log[0]["kind"] == "ack" and not any(ch.isdigit() for ch in log[0]["text"])
-    assert log[1]["kind"] == "answer" and log[1]["t_ms"] >= log[0]["end_ms"]
+    opener, prefix, answer = log[:3]  # cached opener, then the streamed prefix, then the answer
+    assert opener["text"] in ENHANCED.instant_openers and "instant_opener" in simple
+    assert prefix["kind"] == "ack" and not any(ch.isdigit() for ch in prefix["text"])
+    assert prefix["t_ms"] - opener["end_ms"] < 100  # streamed: no audible gap after the opener
+    assert answer["kind"] == "answer" and answer["t_ms"] >= prefix["end_ms"]
+    assert by[("simple_question", "enhanced")]["turns"][0]["first_audio_ms"] < 500
     assert not any(k.startswith(("specul", "prefix")) for k in kinds("simple_question", "baseline"))

@@ -91,7 +91,7 @@ How shipping voice stacks avoid the canned "One moment" and hide latency:
 
 Recent research for further TTFT cuts (next steps):
 
-- **RelayS2S** (arXiv 2603.23346): a small speech-to-speech model speaks a fast prefix while the cascade generates the rest; it reports P90 first audio of about 81 ms against about 1 s. **Implemented, text-model variant:** gpt-4o-mini writes the prefix (0.7–1.1 s measured, started at the probe, so it overlaps the end of the turn), TTS speaks it, and a rule verifier gates it. A true speech-to-speech prefix model would be faster.
+- **RelayS2S** (arXiv 2603.23346): a small speech-to-speech model speaks a fast prefix while the cascade generates the rest; it reports P90 first audio of about 81 ms against about 1 s. **Implemented, text-model variant:** gpt-4o-mini writes the prefix (0.7–1.1 s measured, started at the probe, so it overlaps the end of the turn), TTS speaks it, and a rule verifier gates it. Because that model is slow, a cached acknowledgement word ("Okay.") plays the instant the turn ends and the prefix continues from it, streamed from its first TTS chunk; first audio is then bounded by the probe and the STT commit (460 ms offline). A true speech-to-speech prefix model would be faster still.
 - **LTS-VoiceAgent** (arXiv 2601.19952): listen while thinking, with incremental reasoning on partial input.
 - **SpeakStream** (arXiv 2505.19206): TTS that streams on incremental text.
 

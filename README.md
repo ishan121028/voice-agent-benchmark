@@ -38,7 +38,7 @@ All arms call the same grounded `ResearchService`, so differences come from the 
 
 Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 
-- **Semantic endpointing**: a short silence probe, then an early STT commit. A transcript that sounds unfinished ("about…", "and") waits for more speech, up to 1.5 s.
+- **Semantic endpointing**: a short silence probe (200 ms, Pipecat's suggested stop time with Smart Turn), then an early STT commit. A transcript that sounds unfinished ("about…", "and") waits for more speech, up to 1.5 s.
 - **Gated barge-in**: playback is ducked by 12 dB on speech onset. Backchannels ("mm-hmm", under 700 ms) resume playback; real interruptions flush it.
 - **Echo guard**: the VAD threshold follows the agent's own playback level, so it doesn't interrupt itself.
 - **Tool-call preambles, not canned fillers**: the LLM writes a short, varied spoken preamble alongside its first tool call ("Sure, pulling up Nvidia's numbers"), the pattern OpenAI Realtime recommends. If the model omits one, the workflow's template acknowledgement is spoken instead. A "still working" line plays only after 3 s of silence, and each phrase is used at most once per session.
@@ -46,7 +46,7 @@ Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 - **Voice cues** (`backend/voice/cues.py`): speaking rate, loudness against the user's earlier turns, interruptions, and frustrated or hesitant wording are passed to the LLM ("How the user sounded…") and to TTS as a delivery tone (gpt-4o-mini-tts `instructions`).
 - **Prosody**: per-sentence speed and emotion (slower for figures, calmer for caveats) via Cartesia `generation_config`.
 - **Preemptive generation** (LiveKit-style): at the endpoint probe, the whole turn (LLM, tools, grounding) starts on a scratch copy of the session, and its speech is held back. If the final transcript and cues match, it is adopted; otherwise it is discarded without touching the session (`ResearchService.speculate/adopt/discard`).
-- **Fast relay prefix** (after RelayS2S): a small, non-reasoning model (`gpt-4o-mini`, `OPENAI_PREFIX_MODEL`) writes a few opening words ("Alright, Apple's margins."). They are synthesized during the probe and played the moment the turn ends. A rule verifier rejects figures, questions, stalling phrases and anything over eight words. The main LLM is told an opener was spoken, so it skips its preamble and leads with the headline. Offline, a rule-based stand-in is used.
+- **Fast relay prefix** (after RelayS2S): a small, non-reasoning model (`gpt-4o-mini`, `OPENAI_PREFIX_MODEL`) writes a few opening words ("Alright, Apple's margins."). They are generated during the probe, and their speech streams into playback from the first chunk. A cached **instant opener** ("Okay.", "Right.", "Sure.", "Alright.", rotating) plays the moment the turn ends, covering the prefix model's 0.7–1.2 s; the model is told it was said and writes only what follows ("Okay." → "Nvidia."; "Sure." → "AMD it is."). A rule verifier rejects figures, questions, stalling phrases and anything over eight words. The main LLM is told an opener was spoken, so it skips its preamble and leads with the headline. Offline, a rule-based stand-in is used.
 - **Smart Turn** (optional, `--turn smart`): Pipecat's Smart Turn v3.2 audio model (about 7 ms on CPU) is *fused* with the text rule. Text that sounds unfinished always waits; otherwise the audio must reach P(done) ≥ 0.15. On its own it was unreliable on our test speech, so it only vetoes.
 - **emotion2vec** (optional, `--emotion emotion2vec`): emotion2vec+ base classifies the turn audio (about 45 ms on CPU). It runs while STT finishes, and confident angry, sad or happy labels are added to the voice cues.
 - **Agent backchannels**: "mm-hmm" during long user turns.
@@ -65,12 +65,12 @@ Nine scripted conversations live in `benchmarks/scenarios/`: simple question, pa
 
 Offline (`--mode fake`, the default) uses fake STT, TTS and LLM providers on a **virtual clock**, so runs are fast and bit-for-bit reproducible. The GPT-Live arm uses a simulator in this mode, so its offline numbers say nothing about GPT-Live itself.
 
-Latest offline run (simulated providers; this checks the plumbing and the expected differences, it does not measure real latency). Preemptive generation and the relay prefix cut enhanced answer time from 4387 to 3439 ms:
+Latest offline run (simulated providers; this checks the plumbing and the expected differences, it does not measure real latency). Preemptive generation and the relay prefix cut enhanced answer time from 4387 to 2995 ms. The instant opener, the streamed prefix and the 200 ms probe cut first audio from 1100 to 460 ms, which is now the 200 ms probe plus the STT commit:
 
 | Metric | baseline | enhanced | gpt_live (simulator) |
 |---|---|---|---|
-| First audio p50 (ms) | 4300 | 1100 | 500 |
-| Answer p50 (ms) | 7790 | 3439 | 7274 |
+| First audio p50 (ms) | 4300 | 460 | 500 |
+| Answer p50 (ms) | 7790 | 2995 | 7274 |
 | Content OK | 10/11 (echo) | 11/11 | 11/11 |
 | Cut user off on a pause | yes | no | yes |
 | Stopped on a backchannel | yes | no | yes |

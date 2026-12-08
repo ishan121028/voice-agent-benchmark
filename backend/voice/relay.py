@@ -30,9 +30,19 @@ never promise what the answer will be. Never say "one moment", "great question",
 If the message is small talk, thanks, or a short reply to a question you asked, output exactly: -"""
 
 
-def verify_prefix(text: str | None) -> str | None:
-    """The commit check: return a speakable prefix, or None to stay silent."""
+_ACK_WORD = re.compile(r"^(?:okay|ok|right|sure|alright|all right|got it|mm+)\b[,.!]?\s*", re.I)
+
+AFTER_OPENER = ('\nYou have already said "{after}" out loud. Write only the words that follow it, and do not '
+                'start with another acknowledgement such as okay, right, sure or alright.')
+
+
+def verify_prefix(text: str | None, *, after: str | None = None) -> str | None:
+    """The commit check: return a speakable prefix, or None to stay silent. With `after` (an opener already
+    spoken), a leading acknowledgement word is dropped so it isn't said twice."""
     t = (text or "").strip().strip('"').strip()
+    if after and t != "-":
+        t = _ACK_WORD.sub("", t).strip()
+        t = t[:1].upper() + t[1:]
     if not t or t == "-" or re.search(r"\d", t) or "?" in t or _BANNED.search(t):
         return None
     if len(t.split()) > MAX_WORDS:
@@ -44,7 +54,8 @@ class PrefixModel(Protocol):
     usage: dict[str, int]
     model: str
 
-    async def prefix(self, text: str, *, last_agent: str | None = None) -> str | None: ...
+    async def prefix(self, text: str, *, last_agent: str | None = None, after: str | None = None) -> str | None:
+        ...
 
 
 class OpenAIPrefix:
@@ -56,8 +67,8 @@ class OpenAIPrefix:
         self.usage: dict[str, int] = {}
         self.recent: deque[str] = deque(maxlen=3)
 
-    async def prefix(self, text: str, *, last_agent: str | None = None) -> str | None:
-        system = PREFIX_PROMPT
+    async def prefix(self, text: str, *, last_agent: str | None = None, after: str | None = None) -> str | None:
+        system = PREFIX_PROMPT + (AFTER_OPENER.format(after=after) if after else "")
         if self.recent:
             system += "\nYou recently said: " + " | ".join(self.recent) + " Start differently this time."
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
@@ -70,7 +81,7 @@ class OpenAIPrefix:
             for k, v in resp.usage.model_dump(exclude_none=True).items():
                 if isinstance(v, int):
                     self.usage[k] = self.usage.get(k, 0) + v
-        out = verify_prefix(resp.choices[0].message.content)
+        out = verify_prefix(resp.choices[0].message.content, after=after)
         if out:
             self.recent.append(out)
         return out
@@ -80,15 +91,15 @@ class RuleBasedPrefix:
     """Offline stand-in with a fixed delay on the session clock. Varied, but not context-aware."""
 
     model = "rule-prefix"
-    OPENERS = ("Sure, let's take a look.", "Okay, let's see.", "Right, looking into that.", "Sure thing.",
+    OPENERS = ("Sure, let's take a look.", "Okay, let's see.", "Right, looking into that.", "Okay, pulling that up.",
                "Okay, on it.")
 
     def __init__(self, clock: Clock, delay_ms: float = 150.0) -> None:
         self.clock, self.delay_ms = clock, delay_ms
         self.usage: dict[str, int] = {}
 
-    async def prefix(self, text: str, *, last_agent: str | None = None) -> str | None:
+    async def prefix(self, text: str, *, last_agent: str | None = None, after: str | None = None) -> str | None:
         await self.clock.sleep_ms(self.delay_ms)
         if last_agent and last_agent.rstrip().endswith("?"):
             return None  # answering our question: get straight to it
-        return verify_prefix(self.OPENERS[zlib.crc32(text.encode()) % len(self.OPENERS)])
+        return verify_prefix(self.OPENERS[zlib.crc32(text.encode()) % len(self.OPENERS)], after=after)
