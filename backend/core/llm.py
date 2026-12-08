@@ -4,28 +4,36 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from typing import Any, Callable, Protocol
 
 from pydantic import BaseModel, Field
 
-from .answers import compose_summary
+from .answers import (FUNDAMENTALS, compose_comparison, compose_history, compose_quote, compose_summary,
+                      pick_comparable)
 from .evidence import Evidence
 
 VALIDATOR_PREFIX = "[validator]"
 
 SYSTEM_PROMPT = """You are a voice research assistant for US-listed public companies. Your words are spoken aloud.
 
-Workflow for each request:
-1. Call resolve_company with the company the user named. If the result is ambiguous or not found, ask one short clarifying question and stop.
-2. Call fetch_evidence for the resolved ticker.
-3. Answer in at most 90 words of plain, conversational sentences. No lists, markdown or symbols other than $ and %.
+Tools:
+- resolve_company: turn a spoken name into a ticker. Call it once per company before any tool that takes a ticker. If the result is ambiguous or not found, ask one short clarifying question and stop.
+- fetch_evidence: SEC-filing figures (revenue, income, margins, EPS, cash) for one ticker. Use for a general overview.
+- compare_companies: one SEC metric for two to four tickers. Use when the user compares companies.
+- calculate: ratio, difference or percent change between two evidence IDs you already have. Never do arithmetic yourself; cite the ID it returns.
+- explain_metric: plain definition of a financial term.
+- get_quote: latest daily close, change from the previous close, volume, day range and 52-week range.
+- get_price_history: share-price return, high, low and average volume over the last N trading days (week 5, month 21, three months 63, year 252).
+Call independent tools in parallel when you can. Answer in at most 90 words of plain, conversational sentences. No lists, markdown or symbols other than $ and %.
 
 Grounding rules:
-- Every sentence that contains a figure or a date must end with the exact evidence ID(s) in square brackets, e.g. "Revenue was $215.9 billion [NVDA-revenue-A-2026-01-25]."
-- Only state figures and dates that appear in the evidence. Round money to one decimal place in billions or millions. Write dates like "January 25, 2026". Spell out other counts in words.
-- If evidence is stale or missing, say so plainly. Never estimate or fill in numbers. You have no share price data.
+- Every sentence that contains a figure or a date must end with the exact evidence ID(s) in square brackets, e.g. "Revenue was $215.9 billion [NVDA-revenue-A-2026-01-25]." or "It closed at $150.57, down 0.8% [NVDA-close-D-2026-12-03, NVDA-change_pct-D-2026-12-03]." This applies to share prices and calculated figures too.
+- Only state figures and dates that appear in the evidence. Round money to one decimal place in billions or millions and share prices to cents. Write dates like "January 25, 2026". Spell out other counts in words.
+- If evidence is stale or missing, say so plainly. Never estimate or fill in numbers. Prices are daily closes, not live intraday quotes.
+- A filings overview excludes share price and valuation: end it by saying so and offer to check the latest price.
 - Separate sourced facts from opinion: introduce your view with "My read:". Give the strongest point on each side and what would change your view.
 - Never tell the user to buy, sell or hold anything.
 - If a tool reports a retrieval failure, say what is missing and offer to retry."""
@@ -72,10 +80,54 @@ class ScriptedLLM:
         return step(messages) if callable(step) else step
 
 
-class RuleBasedLLM:
-    """Deterministic offline stand-in so the full pipeline runs without spending API credits."""
+# Spoken phrase -> metric key, longest phrases first so "revenue growth" beats "revenue".
+TERMS: list[tuple[str, str]] = [
+    (r"price[- ]to[- ]earnings|p/?e ratio", "price_to_earnings"),
+    (r"earnings per share|\beps\b", "eps_diluted"),
+    (r"revenue growth|sales growth", "revenue_yoy_pct"),
+    (r"gross margin", "gross_margin_pct"),
+    (r"operating margin", "operating_margin_pct"),
+    (r"operating income|operating profit", "operating_income"),
+    (r"gross profit", "gross_profit"),
+    (r"net income|net profit|profits?|earnings", "net_income"),
+    (r"revenues?|sales", "revenue"),
+    (r"\bcash\b", "cash"),
+    (r"\bvolume\b", "volume"),
+    (r"share price|stock price", "share_price"),
+]
+EXPLAIN = re.compile(r"(?:what(?:'s| is| does)(?: an?| the)?|define|explain|meaning of)\s+(" +
+                     "|".join(t for t, _ in TERMS) + r")\b", re.I)
+COMPARE = re.compile(r"\b(compare[sd]?|comparison|versus|vs\.?|against)\b", re.I)
+SPLIT = re.compile(r"\s*(?:,|\band\b|\bversus\b|\bvs\.?|\bwith\b|\bto\b|\bagainst\b)\s*", re.I)
+FILLER = re.compile(r"\b(compare[sd]?|comparison|how|does|do|did|is|are|can you|please|the|of|for|between|their|"
+                    r"which|one|has|have|higher|lower|bigger|more)\b|'s\b|[?.!]", re.I)
+PRICE = re.compile(r"\b(price|prices|trading|traded|volume|52[- ]week|moved|move|moving|up today|down today|"
+                   r"returns?|performance|performed|stock doing|shares doing)\b", re.I)
+PERIODS = [(r"three months|quarter|3 months", 63), (r"six months|half a year|6 months", 126),
+           (r"\byear\b|twelve months|12 months", 252), (r"\bmonth\b", 21), (r"\bweek\b", 5)]
+HISTORY = re.compile(r"\b(past|last|this|over the)\b.*\b(week|month|months|quarter|year)\b|\b(performance|performed|"
+                     r"returns?)\b", re.I)
 
-    model = "rule-based-v1"
+
+def _metric(text: str, default: str = "revenue") -> str:
+    return next((key for pat, key in TERMS if re.search(pat, text, re.I) and key in FUNDAMENTALS), default)
+
+
+def _names(text: str) -> list[str]:
+    stripped = text
+    for pat, _ in TERMS:
+        stripped = re.sub(pat, " ", stripped, flags=re.I)
+    stripped = FILLER.sub(" ", stripped)
+    return [p.strip() for p in SPLIT.split(stripped) if p and p.strip()][:4]
+
+
+class RuleBasedLLM:
+    """Deterministic offline stand-in so the full pipeline runs without spending API credits.
+
+    Intents, checked in order: define a term, compare companies, share price or price history, then a filings overview.
+    """
+
+    model = "rule-based-v2"
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
         turn_start = max(
@@ -84,29 +136,114 @@ class RuleBasedLLM:
         )
         user_text = messages[turn_start]["content"]
         results = [json.loads(m["content"]) for m in messages[turn_start:] if m["role"] == "tool"]
-        resolved = next((r for r in results if r.get("tool") == "resolve_company"), None)
-        fetched = next((r for r in results if r.get("tool") == "fetch_evidence"), None)
+        available = {t["function"]["name"] for t in tools}
 
-        def say(text: str) -> LLMResponse:
-            return LLMResponse(model=self.model, content=text)
+        explain = EXPLAIN.search(user_text)
+        if explain and "explain_metric" in available:
+            return self._explain(explain.group(1), results)
+        if COMPARE.search(user_text) and len(_names(user_text)) >= 2 and "compare_companies" in available:
+            return self._compare(user_text, results)
+        if PRICE.search(user_text) and "get_quote" in available:
+            return self._price(user_text, results)
+        return self._overview(user_text, results)
 
-        if resolved is None:
-            return LLMResponse(model=self.model, tool_calls=[tool_call("resolve_company", query=user_text)])
+    # --- intents -------------------------------------------------------------------------------
+
+    def _say(self, text: str) -> LLMResponse:
+        return LLMResponse(model=self.model, content=text)
+
+    def _call(self, *calls: ToolCall) -> LLMResponse:
+        return LLMResponse(model=self.model, tool_calls=list(calls))
+
+    @staticmethod
+    def _of(results: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+        return [r for r in results if r.get("tool") == tool]
+
+    def _resolution(self, resolved: dict[str, Any]) -> dict[str, Any] | LLMResponse:
+        """The resolved company, or the spoken reply when resolution didn't succeed."""
         if "error" in resolved:
-            return say("Sorry, I couldn't look that company up. Which company did you mean?")
+            return self._say("Sorry, I couldn't look that company up. Which company did you mean?")
         candidates = resolved["candidates"]
         if resolved["status"] == "not_found":
-            return say("I couldn't match that to a US-listed company. Which company would you like me to look at?")
+            return self._say("I couldn't match that to a US-listed company. Which company would you like me to look at?")
         if resolved["status"] == "ambiguous":
             options = " or ".join(f"{c['name']}, ticker {' '.join(c['ticker'])}" for c in candidates)
-            return say(f"Just to check, did you mean {options}?")
-        company = candidates[0]
-        if fetched is None:
-            return LLMResponse(model=self.model, tool_calls=[tool_call("fetch_evidence", ticker=company["ticker"])])
-        if "error" in fetched:
-            return say(f"I couldn't retrieve {company['name']}'s filings just now. Would you like me to try again?")
-        evidence = [Evidence.model_validate(e) for e in fetched["evidence"]]
-        return say(compose_summary(company["name"], evidence, fetched.get("stale", [])))
+            return self._say(f"Just to check, did you mean {options}?")
+        return candidates[0]
+
+    def _explain(self, phrase: str, results: list[dict[str, Any]]) -> LLMResponse:
+        done = self._of(results, "explain_metric")
+        if not done:
+            key = next(k for pat, k in TERMS if re.fullmatch(pat, phrase, re.I) or re.search(pat, phrase, re.I))
+            return self._call(tool_call("explain_metric", metric=key))
+        if "error" in done[0]:
+            return self._say("Sorry, I don't have a definition for that term.")
+        return self._say(done[0]["definition"])
+
+    def _compare(self, user_text: str, results: list[dict[str, Any]]) -> LLMResponse:
+        resolutions = self._of(results, "resolve_company")
+        if not resolutions:
+            return self._call(*(tool_call("resolve_company", query=n) for n in _names(user_text)))
+        companies = []
+        for r in resolutions:
+            outcome = self._resolution(r)
+            if isinstance(outcome, LLMResponse):
+                return outcome
+            if outcome["ticker"] not in {c["ticker"] for c in companies}:
+                companies.append(outcome)
+        if len(companies) < 2:
+            return self._say("I need two different companies to compare. Which two would you like?")
+        names = {c["ticker"]: c["name"] for c in companies}
+        metric = _metric(user_text)
+        compared = self._of(results, "compare_companies")
+        if not compared:
+            return self._call(tool_call("compare_companies", tickers=list(names), metric=metric))
+        if "error" in compared[0]:
+            return self._say("I couldn't retrieve those figures just now. Would you like me to try again?")
+        by_ticker = {t: [Evidence.model_validate(e) for e in compared[0]["evidence"] if e["ticker"] == t]
+                     for t in names}
+        picked = pick_comparable(by_ticker, metric)
+        found = [e for e in picked.values() if e]
+        calc = self._of(results, "calculate")
+        if not calc and len(found) == 2 and found[0].unit == "USD" and all(e.value > 0 for e in found):
+            big, small = sorted(found, key=lambda e: -e.value)
+            return self._call(tool_call("calculate", operation="ratio", a=big.id, b=small.id))
+        ratio = Evidence.model_validate(calc[0]["evidence"][0]) if calc and calc[0].get("evidence") else None
+        return self._say(compose_comparison(metric, names, picked, ratio))
+
+    def _price(self, user_text: str, results: list[dict[str, Any]]) -> LLMResponse:
+        resolutions = self._of(results, "resolve_company")
+        if not resolutions:
+            return self._call(tool_call("resolve_company", query=user_text))
+        company = self._resolution(resolutions[0])
+        if isinstance(company, LLMResponse):
+            return company
+        days = next((d for pat, d in PERIODS if re.search(pat, user_text, re.I)), 21)
+        tool = "get_price_history" if HISTORY.search(user_text) else "get_quote"
+        got = self._of(results, tool)
+        if not got:
+            args = {"ticker": company["ticker"], **({"days": days} if tool == "get_price_history" else {})}
+            return self._call(tool_call(tool, **args))
+        if "error" in got[0]:
+            return self._say(f"I couldn't retrieve {company['name']}'s share price just now. Want me to try again?")
+        evidence = [Evidence.model_validate(e) for e in got[0]["evidence"]]
+        compose = compose_history if tool == "get_price_history" else compose_quote
+        return self._say(compose(company["name"], evidence, got[0].get("stale", [])))
+
+    def _overview(self, user_text: str, results: list[dict[str, Any]]) -> LLMResponse:
+        resolutions = self._of(results, "resolve_company")
+        if not resolutions:
+            return self._call(tool_call("resolve_company", query=user_text))
+        company = self._resolution(resolutions[0])
+        if isinstance(company, LLMResponse):
+            return company
+        fetched = self._of(results, "fetch_evidence")
+        if not fetched:
+            return self._call(tool_call("fetch_evidence", ticker=company["ticker"]))
+        if "error" in fetched[0]:
+            return self._say(f"I couldn't retrieve {company['name']}'s filings just now. Would you like me to try again?")
+        evidence = [Evidence.model_validate(e) for e in fetched[0]["evidence"]]
+        return self._say(compose_summary(company["name"], evidence, fetched[0].get("stale", [])))
 
 
 class OpenAIChatLLM:

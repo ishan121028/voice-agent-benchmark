@@ -12,10 +12,14 @@ from pydantic import BaseModel, Field
 
 DEFAULT_SNAPSHOT = Path(__file__).resolve().parents[2] / "evals" / "fixtures" / "evidence" / "sec_snapshot.json"
 
-PeriodType = Literal["annual", "quarter", "instant"]
+PeriodType = Literal["annual", "quarter", "instant", "day", "window"]  # day/window: share-price data
 
 # Beyond these ages the figure is still reported, but flagged as stale.
-MAX_AGE_DAYS: dict[str, int] = {"annual": 15 * 30, "quarter": 6 * 30, "instant": 6 * 30}
+MAX_AGE_DAYS: dict[str, int] = {"annual": 15 * 30, "quarter": 6 * 30, "instant": 6 * 30, "day": 5, "window": 5}
+
+
+class ProviderError(RuntimeError):
+    """Retryable retrieval failure (timeout, 5xx, rate limit)."""
 
 
 
@@ -41,7 +45,8 @@ class Evidence(BaseModel):
         return (today - self.period_end).days > MAX_AGE_DAYS[self.period_type]
 
     def label(self) -> str:
-        span = {"annual": "fiscal year ended", "quarter": "quarter ended", "instant": "as of"}[self.period_type]
+        span = {"annual": "fiscal year ended", "quarter": "quarter ended", "instant": "as of", "day": "trading day",
+                "window": "period ended"}[self.period_type]
         return f"{self.metric} ({span} {self.period_end.isoformat()})"
 
 

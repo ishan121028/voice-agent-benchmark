@@ -1,0 +1,8 @@
+{
+  "id": "share_price",
+  "description": "Market-data tool: latest daily close and move, from the frozen price snapshot.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "What's Nvidia's share price?"}],
+     "expect": {"mentions": ["NVIDIA", "150"], "answer_marker": "closed|close"}}
+  ]
+}

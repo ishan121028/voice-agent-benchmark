@@ -1,0 +1,8 @@
+{
+  "id": "comparison",
+  "description": "Two companies in one request: the agent resolves both, compares one metric and computes the ratio with a tool.",
+  "turns": [
+    {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Compare Nvidia and AMD revenue."}],
+     "expect": {"mentions": ["NVIDIA", "AMD|Advanced Micro Devices"], "answer_marker": "billion"}}
+  ]
+}

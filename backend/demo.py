@@ -4,6 +4,7 @@
     uv run python -m backend.demo --llm rule      # deterministic planner instead of gpt-4.1-mini
     uv run python -m backend.demo --tts openai    # cascade voice from OpenAI instead of Cartesia
     uv run python -m backend.demo --max-minutes 2 # hard per-call cap (GPT-Live bills per minute)
+    uv run python -m backend.demo --market live   # live daily prices from Yahoo instead of the frozen snapshot
 
 The page streams 20 ms mic frames (24 kHz PCM16) over a websocket; the server feeds them to the same
 VoiceAgent interface the benchmark uses and streams the loudspeaker frames back, plus a transcript.
@@ -86,7 +87,7 @@ class DemoSession:
         await self.send(json.dumps({"type": "status", "t_ms": t, "busy": bool(getattr(self.agent, "busy", False))}))
 
 
-def real_agent_factory(llm: str, tts: str = "cartesia") -> AgentFactory:
+def real_agent_factory(llm: str, tts: str = "cartesia", market: str = "fixture") -> AgentFactory:
     from backend.core.evidence import Snapshot
     from benchmarks.arms import build_agent
     from benchmarks.cost import Providers
@@ -94,11 +95,15 @@ def real_agent_factory(llm: str, tts: str = "cartesia") -> AgentFactory:
 
     snapshot = Snapshot.load()
     providers = Providers(stt="openai", tts=tts, llm=llm, live="openai")
+    prices = None
+    if market == "live":
+        from backend.core.market import YahooMarket
+        prices = YahooMarket()
 
     def make(arm: str, clock: Clock) -> Any:
         Path("results/demo").mkdir(parents=True, exist_ok=True)
         return build_agent(arm, providers=providers, clock=clock, oracle=ScriptOracle(), snapshot=snapshot,
-                           trace_path=f"results/demo/{arm}.jsonl")
+                           trace_path=f"results/demo/{arm}.jsonl", market=prices)
     return make
 
 
@@ -170,7 +175,7 @@ async def serve_demo(host: str, port: int, factory: AgentFactory, *, arms: tuple
 async def _main(args: argparse.Namespace) -> None:
     from benchmarks.arms import ARMS
 
-    server = await serve_demo(args.host, args.port, real_agent_factory(args.llm, args.tts), arms=ARMS,
+    server = await serve_demo(args.host, args.port, real_agent_factory(args.llm, args.tts, args.market), arms=ARMS,
                               max_minutes=args.max_minutes)
     print(f"Open http://{args.host}:{args.port} (Ctrl-C to stop). Calls are capped at {args.max_minutes} min.")
     await server.serve_forever()
@@ -186,6 +191,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--tts", choices=["cartesia", "openai"], default="cartesia",
                    help="voice for the cascade arms; openai uses gpt-4o-mini-tts (OpenAI credits)")
     p.add_argument("--max-minutes", type=float, default=3.0)
+    p.add_argument("--market", choices=["fixture", "live"], default="fixture",
+                   help="share prices: frozen snapshot (matches the SEC data date) or live Yahoo daily bars")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     load_env()

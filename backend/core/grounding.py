@@ -9,9 +9,15 @@ from pydantic import BaseModel, Field
 
 from .evidence import Evidence
 
-CITATION = re.compile(r"\s*\[([A-Z][A-Z0-9.\-]*-[a-z_]+-[AQI]-\d{4}-\d{2}-\d{2})\]")
+_ID = r"[A-Z][A-Z0-9.\-]*-[a-z0-9_]+-[AQIDW]-\d{4}-\d{2}-\d{2}"
+EVIDENCE_ID = re.compile(_ID)
+# One or more IDs per bracket: "[A]" or "[A, B]" (models often group them).
+CITATION = re.compile(rf"\s*\[\s*{_ID}(?:\s*[,;]?\s*{_ID})*\s*\]")
+_DESCRIPTOR = re.compile(r"\b52[- ]week\b", re.I)  # "52-week high" names a window, it is not a figure
 _MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
 _DATE = re.compile(rf"\b({_MONTHS})\s+(\d{{1,2}}),?\s+(\d{{4}})\b|\b(\d{{4}})-(\d{{2}})-(\d{{2}})\b")
+# "November 3" with no year (e.g. "between November 3 and December 3, 2026").
+_PARTIAL_DATE = re.compile(rf"\b({_MONTHS})\s+(\d{{1,2}})\b(?!,?\s+\d{{4}})")
 _NUMBER = re.compile(
     r"(?<![A-Za-z0-9.])(\$)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?"
     r"(?:\s*(%|percent|trillion|billion|million|thousand|cents?)\b|(%))?"
@@ -61,7 +67,7 @@ def check_answer(text: str, evidence: dict[str, Evidence]) -> GroundingReport:
         errors.append("personalized buy/sell/hold advice is not allowed")
 
     for sentence in _sentences(text):
-        cited_ids = CITATION.findall(sentence)
+        cited_ids = [i for m in CITATION.finditer(sentence) for i in EVIDENCE_ID.findall(m.group())]
         cited_all.extend(cited_ids)
         unknown = [i for i in cited_ids if i not in evidence]
         errors.extend(f"citation {i} is not in the retrieved evidence" for i in unknown)
@@ -83,6 +89,11 @@ def check_answer(text: str, evidence: dict[str, Evidence]) -> GroundingReport:
             if not any(said in _evidence_dates(e) for e in sources):
                 errors.append(f"date '{m.group(0)}' is not supported by cited evidence in: {body.strip()!r}")
         body = _DATE.sub(" ", body)
+        for m in _PARTIAL_DATE.finditer(body):
+            month, day = _MONTHS.split("|").index(m.group(1)) + 1, int(m.group(2))
+            if not any((d.month, d.day) == (month, day) for e in sources for d in _evidence_dates(e)):
+                errors.append(f"date '{m.group(0)}' is not supported by cited evidence in: {body.strip()!r}")
+        body = _DESCRIPTOR.sub(" ", _PARTIAL_DATE.sub(" ", body))
 
         for m in _NUMBER.finditer(body):
             dollar, whole, frac, unit, pct = m.groups()

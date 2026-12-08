@@ -50,7 +50,7 @@ Deviations from PLAN.md, all deliberate: no Pipecat; the loop is small and must 
 
 ### Scenarios and metrics
 
-Seven scripted conversations live in `benchmarks/scenarios/`: simple question, pause mid-turn, backchannel during the answer, correction interrupt, clarification, missing data, and echo robustness. Each run streams user audio in 20 ms frames, records both channels, and scores:
+Nine scripted conversations live in `benchmarks/scenarios/`: simple question, pause mid-turn, backchannel during the answer, correction interrupt, clarification, missing data, echo robustness, a two-company comparison (multi-tool) and a share-price question. Each run streams user audio in 20 ms frames, records both channels, and scores:
 
 - first-audio and answer latency;
 - content correctness, with forbidden words checked;
@@ -64,8 +64,8 @@ Latest offline run (simulated providers; this checks the plumbing and the expect
 | Metric | baseline | enhanced | gpt_live (simulator) |
 |---|---|---|---|
 | First audio p50 (ms) | 1960 | 1180 | 500 |
-| Answer p50 (ms) | 5488 | 3937 | 5686 |
-| Content OK | 8/9 (echo) | 9/9 | 9/9 |
+| Answer p50 (ms) | 5430 | 4027 | 4994 |
+| Content OK | 10/11 (echo) | 11/11 | 11/11 |
 | Cut user off on a pause | yes | no | yes |
 | Stopped on a backchannel | yes | no | yes |
 
@@ -83,7 +83,7 @@ uv run python -m benchmarks.run --mode live --reps 3 --max-usd 5     # full matr
 
 `--mode live` uses OpenAI realtime transcription, Cartesia TTS, GPT-Live and gpt-4.1-mini for the shared research service (`--llm rule` keeps the deterministic rule-based planner instead). Override single components with `--stt/--tts/--llm/--live`. Real runs always use real-time pacing. When real STT or GPT-Live must hear the user, `--audio` defaults to macOS `say` voices (synthetic tones are refused, since they would waste paid minutes).
 
-Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend. One pass of the two cascade arms over all 7 scenarios uses about 10k Cartesia characters (≈ credits), so the free tier covers only about one pass.
+Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.45 for one pass over all 9 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 9 scenarios × 3 reps) is estimated at about $1.40 of OpenAI spend. One pass of the two cascade arms over all 9 scenarios uses about 13k Cartesia characters (≈ credits).
 
 `--tts openai` swaps Cartesia for OpenAI `gpt-4o-mini-tts` (about $0.015 per 1k characters, billed to OpenAI and counted in `--max-usd`). Prosody is then passed as a spoken-style instruction. Because this changes the cascade voice, don't mix runs that use Cartesia and runs that use OpenAI TTS in one comparison.
 
@@ -91,7 +91,7 @@ If a provider runs out of credit or quota, the run stops instead of scoring ever
 
 ### First live results
 
-One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of OpenAI spend. The 3-rep run stopped in rep 1 when the Cartesia credits ran out. The numbers come from a single repetition, so treat them as indicative.
+One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of OpenAI spend. The 3-rep run stopped in rep 1 when the Cartesia credits ran out. The numbers come from a single repetition, so treat them as indicative. This pass predates the comparison and share-price scenarios and the extra tools, which also changed the system prompt, so rerun all arms before comparing with new results.
 
 | Metric | baseline | enhanced | gpt_live |
 |---|---|---|---|
@@ -119,14 +119,27 @@ Choose an arm, press **Start call**, wait for "speak now", and talk. The page st
 - `--tts openai` is needed for the cascade arms while Cartesia has no credit. Omit it to use Cartesia.
 - `--llm rule` uses the deterministic planner for research, which costs nothing. Speech recognition and GPT-Live still use OpenAI.
 - `--max-minutes N` hard-caps each call (default 3). GPT-Live costs about $0.05/min.
+- `--market live` answers price questions from live Yahoo Finance daily bars (free, no key). The default is the frozen price snapshot, which matches the SEC data date.
 - The server listens on localhost only. Traces go to `results/demo/`.
 
 ## How step 1 works
 
 `RESOLVE_COMPANY → FETCH_EVIDENCE → SYNTHESIZE → RESPOND`, in `backend/core/`:
 
-- `evidence.py`, `tools.py`: frozen SEC EDGAR snapshot (`evals/fixtures/evidence/sec_snapshot.json`, built by `evals/build_evidence_fixtures.py`), typed `resolve_company` / `fetch_evidence` tools, staleness flags, and injectable delay or failures.
-- `policy.py`: the workflow validates every LLM tool proposal (known tool, valid JSON and schema, ticker resolved first, per-turn budget) before anything runs.
+- `evidence.py`, `tools.py`, `market.py`: frozen SEC EDGAR snapshot (`evals/fixtures/evidence/sec_snapshot.json`), daily share prices, staleness flags, and injectable delay or failures. The agent has seven typed tools:
+
+  | Tool | What it returns |
+  |---|---|
+  | `resolve_company` | spoken name → ticker, or ambiguous / not found |
+  | `fetch_evidence` | SEC figures for one ticker: revenue, income, margins, EPS, cash |
+  | `compare_companies` | one SEC metric for two to four tickers |
+  | `calculate` | ratio, difference or percent change of two retrieved evidence IDs, as new citable evidence |
+  | `explain_metric` | plain definition of a financial term |
+  | `get_quote` | latest daily close, change, volume, day range, 52-week range |
+  | `get_price_history` | return, high, low and average volume over the last N trading days |
+
+  Every figure a tool returns is an evidence record, so prices and calculated ratios go through the same grounding check as filings.
+- `policy.py`: the workflow validates every LLM tool proposal before anything runs: known tool, valid JSON and schema, every ticker resolved first, `calculate` only on retrieved evidence with matching units and no division by zero, and at most six calls per turn.
 - `jobs.py`: server-issued request IDs per revision, retries reuse the ID, duplicate events run once, independent requests are never deduped, and a pivot cancels old jobs and suppresses late results.
 - `grounding.py`: every figure and date in an answer must match a cited evidence ID at the stated rounding precision; personalized buy/sell advice is rejected. A failed draft gets one rewrite, then a deterministic grounded fallback (`answers.py`).
 - `turns.py`, `service.py`: backchannels ("mm-hmm") never start or cancel work, superseded turns return nothing, and `record_playback` truncates history to what was actually heard.
@@ -136,4 +149,6 @@ The offline `RuleBasedLLM` stands in for the model so the whole pipeline, and la
 
 ## Fixtures
 
-The evidence snapshot covers NVDA, AMD, AAPL, MSFT, INTC, GOOGL/GOOG (deliberately ambiguous "Alphabet") and TSM (IFRS filer with no US-GAAP facts, the missing-data case). No share prices. Refresh only on purpose: `uv run python -m evals.build_evidence_fixtures`.
+The evidence snapshot covers NVDA, AMD, AAPL, MSFT, INTC, GOOGL/GOOG (deliberately ambiguous "Alphabet") and TSM (IFRS filer with no US-GAAP facts, the missing-data case). Refresh only on purpose: `uv run python -m evals.build_evidence_fixtures`.
+
+The price snapshot (`evals/fixtures/market/daily_bars.json`) holds about a year of Yahoo Finance daily bars for the same tickers, cut off at the SEC snapshot date so the benchmark never sees future prices. TSM has prices but no SEC figures. Refresh with `uv run python -m evals.build_market_fixtures`.

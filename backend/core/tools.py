@@ -3,22 +3,46 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import date
-from typing import Any, Awaitable, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from .evidence import Evidence, Snapshot
+from .evidence import Evidence, ProviderError, Snapshot
+
+if TYPE_CHECKING:
+    from .market import MarketProvider
 
 Metric = Literal[
     "revenue", "revenue_yoy_pct", "net_income", "operating_income", "gross_profit",
     "eps_diluted", "cash", "gross_margin_pct", "operating_margin_pct",
 ]
 ALL_METRICS: tuple[str, ...] = Metric.__args__  # type: ignore[attr-defined]
+TICKER = r"^[A-Z][A-Z.\-]{0,5}$"
+EVIDENCE_ID = r"^[A-Z][A-Z0-9.\-]*-[a-z0-9_]+-[AQIDW]-\d{4}-\d{2}-\d{2}$"
 
-
-class ProviderError(RuntimeError):
-    """Retryable retrieval failure (timeout, 5xx, rate limit)."""
+METRIC_DEFINITIONS: dict[str, str] = {
+    "revenue": "Revenue is the money a company brings in from selling its products and services, before any costs.",
+    "revenue_yoy_pct": "Year-over-year revenue growth compares revenue for a period with the same period a year earlier.",
+    "net_income": "Net income is the profit left after every cost, interest payment and tax. It is the bottom line.",
+    "operating_income": "Operating income is profit from the core business: revenue minus the cost of sales and operating "
+                        "expenses, before interest and taxes.",
+    "gross_profit": "Gross profit is revenue minus the direct cost of making what was sold.",
+    "eps_diluted": "Diluted earnings per share is net income divided by the share count, including shares that options "
+                   "and convertibles could create.",
+    "cash": "Cash and cash equivalents is the money a company holds, plus very short-term, very safe investments.",
+    "gross_margin_pct": "Gross margin is gross profit as a share of revenue. It shows how much of each sale is left "
+                        "after the direct cost of making it.",
+    "operating_margin_pct": "Operating margin is operating income as a share of revenue. It shows how much of each sale "
+                            "the core business keeps as profit.",
+    "share_price": "The share price is what one share last traded for. The daily change compares the closing price "
+                   "with the previous day's close.",
+    "volume": "Volume is the number of shares that changed hands during a trading day.",
+    "price_to_earnings": "The price-to-earnings ratio is the share price divided by earnings per share. It shows how "
+                         "much investors pay for each dollar of profit.",
+}
+ExplainableMetric = Literal[tuple(METRIC_DEFINITIONS)]  # type: ignore[valid-type]
 
 
 class ResolveCompanyArgs(BaseModel):
@@ -36,7 +60,7 @@ class ResolveCompanyResult(BaseModel):
 
 
 class FetchEvidenceArgs(BaseModel):
-    ticker: str = Field(pattern=r"^[A-Z][A-Z.\-]{0,5}$", description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
     metrics: list[Metric] | None = Field(default=None, description="Metrics to fetch; omit for all.")
 
 
@@ -46,6 +70,73 @@ class FetchEvidenceResult(BaseModel):
     evidence: list[Evidence]
     missing: list[str]
     stale: list[str] = Field(description="IDs of evidence older than its freshness window.")
+
+
+class CompareCompaniesArgs(BaseModel):
+    tickers: list[str] = Field(min_length=2, max_length=4, description="Tickers returned by resolve_company.")
+    metric: Metric = Field(description="The one metric to compare.")
+
+    @model_validator(mode="after")
+    def _check(self) -> "CompareCompaniesArgs":
+        import re
+        bad = [t for t in self.tickers if not re.match(TICKER, t)]
+        if bad:
+            raise ValueError(f"invalid tickers {bad}")
+        if len(set(self.tickers)) != len(self.tickers):
+            raise ValueError("tickers must be different")
+        return self
+
+
+class EvidenceListResult(BaseModel):
+    """Any tool result that carries citable figures."""
+    evidence: list[Evidence]
+    missing: list[str] = Field(default_factory=list)
+    stale: list[str] = Field(default_factory=list, description="IDs of evidence older than its freshness window.")
+
+
+class CompareCompaniesResult(EvidenceListResult):
+    metric: str
+    as_of: date
+
+
+class CalculateArgs(BaseModel):
+    operation: Literal["ratio", "difference", "percent_change"] = Field(
+        description="ratio = a / b; difference = a - b; percent_change = (a - b) / |b| as a percent.")
+    a: str = Field(pattern=EVIDENCE_ID, description="Evidence ID of the first figure.")
+    b: str = Field(pattern=EVIDENCE_ID, description="Evidence ID of the second figure.")
+
+
+class CalculateResult(EvidenceListResult):
+    expression: str
+
+
+class ExplainMetricArgs(BaseModel):
+    metric: ExplainableMetric = Field(description="The financial term to define.")
+
+
+class ExplainMetricResult(BaseModel):
+    metric: str
+    definition: str
+
+
+class GetQuoteArgs(BaseModel):
+    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+
+
+class QuoteResult(EvidenceListResult):
+    ticker: str
+    source: str
+
+
+class GetPriceHistoryArgs(BaseModel):
+    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    days: int = Field(ge=2, le=252, description="Trading days to look back: 5 is a week, 21 a month, 252 a year.")
+
+
+class PriceHistoryResult(EvidenceListResult):
+    ticker: str
+    days: int
+    source: str
 
 
 class EvidenceProvider(Protocol):
@@ -97,11 +188,15 @@ class FixtureProvider:
         )
 
 
+ToolContext = dict[str, Evidence]  # evidence already retrieved this session, by ID
+
+
 class ToolSpec(BaseModel):
     name: str
     description: str
     args_model: type[BaseModel]
-    run: Callable[[BaseModel], Awaitable[BaseModel]]
+    run: Callable[[BaseModel, ToolContext], Awaitable[BaseModel]]
+    ack: str | None = None  # spoken while the tool runs; {name}/{names} are filled in by the workflow
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -116,17 +211,61 @@ class ToolSpec(BaseModel):
         }
 
 
-def build_tools(provider: EvidenceProvider) -> dict[str, ToolSpec]:
-    async def resolve(args: ResolveCompanyArgs) -> ResolveCompanyResult:
+class ToolInputError(ValueError):
+    """The call was well-formed but cannot be computed (e.g. dividing by zero). Not retried."""
+
+
+def _calc_id(op: str, a: Evidence, b: Evidence) -> str:
+    h = hashlib.sha1(f"{op}|{a.id}|{b.id}".encode()).hexdigest()[:6]
+    letter = {"annual": "A", "quarter": "Q", "instant": "I", "day": "D", "window": "W"}[a.period_type]
+    return f"{a.ticker}-{op}_{h}-{letter}-{a.period_end.isoformat()}"
+
+
+def calculate(args: CalculateArgs, known: ToolContext) -> CalculateResult:
+    a, b = known[args.a], known[args.b]
+    if args.operation in ("ratio", "percent_change") and b.value == 0:
+        raise ToolInputError(f"{b.id} is zero, so a {args.operation} is undefined.")
+    if args.operation == "ratio":
+        value, unit, expr = a.value / b.value, "ratio", f"{a.id} / {b.id}"
+    elif args.operation == "difference":
+        value, unit, expr = a.value - b.value, a.unit, f"{a.id} - {b.id}"
+    else:
+        value, unit, expr = (a.value - b.value) / abs(b.value) * 100, "percent", f"({a.id} - {b.id}) / |{b.id}|"
+    ev = Evidence(id=_calc_id(args.operation, a, b), ticker=a.ticker, metric=args.operation, period_type=a.period_type,
+                  period_start=a.period_start, period_end=a.period_end, value=round(value, 6), unit=unit,
+                  source=f"calculated: {expr}", derived_from=[a.id, b.id])
+    return CalculateResult(evidence=[ev], expression=expr)
+
+
+def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = None) -> dict[str, ToolSpec]:
+    from .market import history_evidence, quote_evidence
+
+    async def resolve(args: ResolveCompanyArgs, _: ToolContext) -> ResolveCompanyResult:
         return await provider.resolve(args.query)
 
-    async def fetch(args: FetchEvidenceArgs) -> FetchEvidenceResult:
+    async def fetch(args: FetchEvidenceArgs, _: ToolContext) -> FetchEvidenceResult:
         return await provider.fetch(args.ticker, args.metrics)
+
+    async def compare(args: CompareCompaniesArgs, _: ToolContext) -> CompareCompaniesResult:
+        results = await asyncio.gather(*(provider.fetch(t, [args.metric]) for t in args.tickers))
+        return CompareCompaniesResult(
+            metric=args.metric, as_of=results[0].as_of,
+            evidence=[e for r in results for e in r.evidence],
+            missing=[r.ticker for r in results if not r.evidence],
+            stale=[i for r in results for i in r.stale],
+        )
+
+    async def calc(args: CalculateArgs, known: ToolContext) -> CalculateResult:
+        return calculate(args, known)
+
+    async def explain(args: ExplainMetricArgs, _: ToolContext) -> ExplainMetricResult:
+        return ExplainMetricResult(metric=args.metric, definition=METRIC_DEFINITIONS[args.metric])
 
     specs = [
         ToolSpec(
             name="resolve_company",
-            description="Resolve a spoken company name or ticker to a listed US company. Call before fetch_evidence.",
+            description="Resolve a spoken company name or ticker to a listed US company. Call before any tool that "
+                        "takes a ticker, once per company.",
             args_model=ResolveCompanyArgs,
             run=resolve,
         ),
@@ -135,6 +274,59 @@ def build_tools(provider: EvidenceProvider) -> dict[str, ToolSpec]:
             description="Fetch dated financial figures from SEC filings for a resolved ticker.",
             args_model=FetchEvidenceArgs,
             run=fetch,
+            ack="Pulling up {name}'s SEC filings.",
+        ),
+        ToolSpec(
+            name="compare_companies",
+            description="Fetch one SEC metric for two to four resolved tickers, to compare them.",
+            args_model=CompareCompaniesArgs,
+            run=compare,
+            ack="Comparing {names}.",
+        ),
+        ToolSpec(
+            name="calculate",
+            description="Compute a ratio, difference or percent change between two figures you already retrieved, "
+                        "by evidence ID. Returns a new citable evidence ID. Use it instead of doing arithmetic.",
+            args_model=CalculateArgs,
+            run=calc,
+        ),
+        ToolSpec(
+            name="explain_metric",
+            description="Plain-language definition of a financial term. No company needed.",
+            args_model=ExplainMetricArgs,
+            run=explain,
         ),
     ]
+
+    if market is not None:
+        async def quote(args: GetQuoteArgs, _: ToolContext) -> QuoteResult:
+            bars = await market.bars(args.ticker)
+            return QuoteResult(ticker=args.ticker, source=market.source,
+                               evidence=quote_evidence(args.ticker, bars, market.source),
+                               missing=[] if bars else ["price"])
+
+        async def history(args: GetPriceHistoryArgs, _: ToolContext) -> PriceHistoryResult:
+            bars = await market.bars(args.ticker)
+            ev = history_evidence(args.ticker, bars, args.days, market.source)
+            return PriceHistoryResult(ticker=args.ticker, days=args.days, source=market.source, evidence=ev,
+                                      missing=[] if ev else ["price_history"])
+
+        specs += [
+            ToolSpec(
+                name="get_quote",
+                description="Latest daily share price for a resolved ticker: close, change from the previous close "
+                            "in dollars and percent, volume, the day's high and low, and the 52-week high and low.",
+                args_model=GetQuoteArgs,
+                run=quote,
+                ack="Checking {name}'s share price.",
+            ),
+            ToolSpec(
+                name="get_price_history",
+                description="Share-price performance over the last N trading days for a resolved ticker: starting and "
+                            "ending close, percent return, high, low and average daily volume.",
+                args_model=GetPriceHistoryArgs,
+                run=history,
+                ack="Checking how {name}'s shares have moved.",
+            ),
+        ]
     return {s.name: s for s in specs}

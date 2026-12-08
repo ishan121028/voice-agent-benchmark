@@ -21,7 +21,7 @@ FAKE = Providers()
 # ---------------------------------------------------------------- scenarios
 def test_all_scenarios_load_and_select():
     all_ = load_scenarios("all")
-    assert len(all_) == 7 and len({s.id for s in all_}) == 7
+    assert len(all_) == 9 and len({s.id for s in all_}) == 9
     picked = load_scenarios("pause_mid_turn,echo_robustness")
     assert [s.id for s in picked] == ["pause_mid_turn", "echo_robustness"]
     with pytest.raises(ValueError):
@@ -173,15 +173,15 @@ def e2e(tmp_path_factory):
 
 def test_e2e_runs_cleanly_and_writes_outputs(e2e):
     out, res, by, _ = e2e
-    assert len(by) == 21
+    assert len(by) == 27
     for r in by.values():
         assert not r["timed_out"] and r["errors"] == [] and r["ungrounded_numbers"] == []
     lines = (out / "runs.jsonl").read_text().splitlines()
-    assert len(lines) == 21 and all(json.loads(x)["record"]["turns"] for x in lines)
+    assert len(lines) == 27 and all(json.loads(x)["record"]["turns"] for x in lines)
     assert json.loads((out / "summary.json").read_text())["meta"]["openai_usd"] == 0
     report = (out / "report.md").read_text()
     assert "| First audio p50 (ms) |" in report and "Offline simulation" in report
-    assert len(list((out / "wav").glob("*.wav"))) == 21
+    assert len(list((out / "wav").glob("*.wav"))) == 27
 
 
 def test_rescore_reproduces_saved_metrics(e2e):

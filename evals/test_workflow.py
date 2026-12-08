@@ -135,11 +135,11 @@ async def test_bad_tool_calls_never_execute(make_service, bad, code):
 
 
 async def test_tool_budget_is_enforced(make_service):
-    flood = calls(*[tool_call("resolve_company", query="Nvidia") for _ in range(6)])
+    flood = calls(*[tool_call("resolve_company", query="Nvidia") for _ in range(8)])
     svc = make_service(ScriptedLLM([flood, say("Which company?")]))
     await svc.handle_utterance("s", "Nvidia")
     codes = [p["validation"] for p in svc.tracer.of_type("tool_proposal")]
-    assert codes.count("ok") == 4 and codes.count("tool_budget_exceeded") == 2
+    assert codes.count("ok") == 6 and codes.count("tool_budget_exceeded") == 2
 
 
 # --- grounding enforcement in the workflow ----------------------------------------------------

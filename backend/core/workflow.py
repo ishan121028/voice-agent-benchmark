@@ -14,13 +14,13 @@ from typing import Any, Callable, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from .answers import compose_summary
+from .answers import compose_comparison, compose_from_evidence, pick_comparable
 from .evidence import Evidence
 from .grounding import check_answer
 from .jobs import JobFailedError, JobManager
 from .llm import SYSTEM_PROMPT, VALIDATOR_PREFIX, ReasoningLLM, ToolCall
 from .policy import Rejection, validate_tool_call
-from .tools import FetchEvidenceResult, ResolveCompanyResult, ToolSpec
+from .tools import EvidenceListResult, FetchEvidenceResult, ResolveCompanyResult, ToolSpec
 from .trace import Tracer
 
 Phase = Literal["RESOLVE_COMPANY", "FETCH_EVIDENCE", "SYNTHESIZE", "RESPOND"]
@@ -117,7 +117,9 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         scratch = list(state["scratch"])
 
         for call in calls:
-            checked = validate_tool_call(call, deps.tools, resolved_tickers=set(resolved), tool_calls_this_turn=count)
+            known = {k: Evidence.model_validate(v) for k, v in evidence.items()}
+            checked = validate_tool_call(call, deps.tools, resolved_tickers=set(resolved), tool_calls_this_turn=count,
+                                         known_evidence=known)
             count += 1
             if isinstance(checked, Rejection):
                 emit(state, "tool_proposal", tool=call.name, arguments=call.arguments, validation=checked.code,
@@ -127,13 +129,16 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 continue
             emit(state, "tool_proposal", tool=call.name, arguments=checked.model_dump(), validation="ok")
             spec = deps.tools[call.name]
-            if call.name == "fetch_evidence":
-                name = resolved[checked.ticker]["name"]
-                deps.on_event("ack", {"revision": state["revision"], "text": f"Pulling up {name}'s SEC filings."})
+            if spec.ack:
+                names = [resolved[t]["name"].rstrip(".") for t in getattr(checked, "tickers", None) or [getattr(checked, "ticker", "")]
+                         if t in resolved]
+                if names:
+                    text = spec.ack.format(name=names[0], names=" and ".join(names))
+                    deps.on_event("ack", {"revision": state["revision"], "text": text})
             try:
                 job = await jobs.run(
                     state["session_id"], state["revision"], call.name, checked.model_dump(mode="json"),
-                    lambda spec=spec, args=checked: spec.run(args),
+                    lambda spec=spec, args=checked, known=known: spec.run(args, known),
                     idempotency_key=f"{state['revision']}:{call.id}",
                 )
             except JobFailedError as exc:
@@ -147,7 +152,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 company = result.candidates[0].model_dump()
                 resolved[company["ticker"]] = company
                 phase = transition({**state, "phase": phase}, "FETCH_EVIDENCE")
-            elif isinstance(result, FetchEvidenceResult):
+            elif isinstance(result, EvidenceListResult | FetchEvidenceResult):
                 evidence.update({e.id: e.model_dump(mode="json") for e in result.evidence})
                 stale_ids = sorted(set(stale_ids) | set(result.stale))
                 phase = transition({**state, "phase": phase}, "SYNTHESIZE")
@@ -172,20 +177,39 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         if attempts >= MAX_ANSWER_ATTEMPTS:
             return Command(goto="fallback", update={"answer_attempts": attempts})
         feedback = {"role": "user", "content": f"{VALIDATOR_PREFIX} Your answer failed grounding checks: "
-                    + "; ".join(report.errors) + ". Rewrite it following the grounding rules."}
+                    + "; ".join(report.errors) + ". Rewrite it following the grounding rules: end every sentence that has a "
+                    "figure or date with the evidence ID(s) it came from, copied exactly from the tool results, e.g. "
+                    "\"It closed at $150.57 on December 3, 2026 [NVDA-close-D-2026-12-03].\""}
         return Command(goto="reason", update={"answer_attempts": attempts, "scratch": [*state["scratch"], feedback]})
 
     def fallback(state: ResearchState) -> dict[str, Any]:
         company = state.get("company")
-        ticker_ev = [Evidence.model_validate(v) for v in state["evidence"].values()
-                     if company and v["ticker"] == company["ticker"]]
-        if company and ticker_ev:
-            text = compose_summary(company["name"], ticker_ev, state["stale_ids"])
-        elif company:
-            text = f"I couldn't verify {company['name']}'s figures just now. Would you like me to try again?"
+        this_turn = list(dict.fromkeys(e["id"] for m in state["scratch"] if m.get("role") == "tool"
+                                       for e in json.loads(m["content"]).get("evidence", [])))
+        turn_ev = [Evidence.model_validate(state["evidence"][i]) for i in this_turn if i in state["evidence"]]
+        compared = {e.ticker for e in turn_ev if not e.derived_from}
+        if len(compared) >= 2:
+            # A comparison: answer about every company fetched this turn, not just the last one resolved.
+            metric = next(e.metric for e in turn_ev if not e.derived_from)
+            by_ticker = {t: [e for e in turn_ev if e.ticker == t and not e.derived_from] for t in sorted(compared)}
+            picked = pick_comparable(by_ticker, metric)
+            names = {t: state["resolved"].get(t, {}).get("name", t) for t in by_ticker}
+            usable = {e.id for e in picked.values() if e}
+            ratio = next((e for e in turn_ev if e.unit == "ratio" and set(e.derived_from) <= usable), None)
+            text = compose_comparison(metric, names, picked, ratio)
+            known = {e.id: e for e in turn_ev}
         else:
-            text = "Sorry, I couldn't work that out. Which company would you like me to look at?"
-        report = check_answer(text, {e.id: e for e in ticker_ev})
+            ticker_ev = [Evidence.model_validate(v) for v in state["evidence"].values()
+                         if company and v["ticker"] == company["ticker"]]
+            ticker_ev = [e for e in ticker_ev if e.id in this_turn] or ticker_ev  # answer what was just asked
+            if company and ticker_ev:
+                text = compose_from_evidence(company["name"], ticker_ev, state["stale_ids"])
+            elif company:
+                text = f"I couldn't verify {company['name']}'s figures just now. Would you like me to try again?"
+            else:
+                text = "Sorry, I couldn't work that out. Which company would you like me to look at?"
+            known = {e.id: e for e in ticker_ev}
+        report = check_answer(text, known)
         emit(state, "fallback_used", grounded=report.ok)
         return {"response": {"text": text, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids,
                              "source": "fallback"}}

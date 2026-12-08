@@ -10,6 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from .jobs import JobManager, StaleJobError
 from .llm import ReasoningLLM
+from .market import DEFAULT_MARKET, FixtureMarket, MarketProvider
 from .tools import EvidenceProvider, build_tools
 from .trace import Tracer
 from .turns import classify_utterance
@@ -27,11 +28,14 @@ class ResearchService:
         checkpointer: Any = None,
         job_timeout_s: float = 5.0,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        market: MarketProvider | None = None,
     ) -> None:
+        if market is None and DEFAULT_MARKET.exists():
+            market = FixtureMarket(today=today)
         self.tracer = tracer or Tracer()
         self.jobs = JobManager(self.tracer, timeout_s=job_timeout_s)
         self.graph = build_workflow(
-            WorkflowDeps(llm=llm, tools=build_tools(provider), jobs=self.jobs, tracer=self.tracer, today=today,
+            WorkflowDeps(llm=llm, tools=build_tools(provider, market), jobs=self.jobs, tracer=self.tracer, today=today,
                          on_event=on_event or (lambda _t, _p: None)),
             checkpointer=checkpointer or InMemorySaver(),
         )

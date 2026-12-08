@@ -31,7 +31,7 @@
 </head>
 <body>
 <h1>Voice agent demo</h1>
-<p class="sub">Talk to the same research agent through each arm. Answers come from frozen SEC data only.</p>
+<p class="sub">Talk to the same research agent through each arm. Answers come from frozen SEC filings and daily share prices (live prices with <code>--market live</code>).</p>
 
 <div class="card">
   <div class="arms">
@@ -60,6 +60,9 @@
     <li>Interrupt with "Actually, do AMD instead." The agent should stop quickly and switch.</li>
     <li>"Tell me about Alphabet." It should ask which share class, then answer "Class A".</li>
     <li>"Tell me about TSMC." It should say the data isn't available rather than invent numbers.</li>
+    <li>"Compare Nvidia and AMD revenue." Two lookups, a comparison and a calculated ratio.</li>
+    <li>"What's Nvidia's share price?" or "How has Apple stock done over the past month?" Daily close, move, volume.</li>
+    <li>"What does EPS mean?" A definition, no company needed.</li>
   </ul>
 </div>
 
