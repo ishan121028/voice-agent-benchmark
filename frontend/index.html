@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice agent demo</title>
+<style>
+  :root { font-family: -apple-system, system-ui, sans-serif; color: #1f2328; background: #f6f8fa; }
+  body { max-width: 820px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+  .sub { color: #59636e; margin-top: 0; }
+  .card { background: #fff; border: 1px solid #d1d9e0; border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  .arms { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .arms label { border: 1px solid #d1d9e0; border-radius: 8px; padding: .5rem .75rem; cursor: pointer; flex: 1; min-width: 180px; }
+  .arms input { margin-right: .4rem; }
+  .arms small { display: block; color: #59636e; margin-top: .2rem; }
+  button { font-size: 1rem; padding: .6rem 1.2rem; border-radius: 8px; border: 1px solid #1f883d; background: #1f883d; color: #fff; cursor: pointer; }
+  button.stop { background: #cf222e; border-color: #cf222e; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .meter { width: 160px; height: 10px; background: #eaeef2; border-radius: 5px; overflow: hidden; }
+  .meter div { height: 100%; width: 0; background: #1f883d; transition: width 60ms; }
+  #status { color: #59636e; }
+  #log { min-height: 140px; max-height: 360px; overflow-y: auto; }
+  .ev { margin: .3rem 0; }
+  .tag { font-size: .75rem; padding: 1px 6px; border-radius: 10px; background: #eaeef2; color: #59636e; margin-right: .4rem; }
+  .err { color: #cf222e; }
+  ul.tips { margin: .25rem 0 0; padding-left: 1.2rem; color: #33393f; }
+  code { background: #eaeef2; padding: 0 4px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Voice agent demo</h1>
+<p class="sub">Talk to the same research agent through each arm. Answers come from frozen SEC data only.</p>
+
+<div class="card">
+  <div class="arms">
+    <label><input type="radio" name="arm" value="baseline">Baseline cascade<small>Plain speech recognition, then the LLM, then speech; silence detection for turn-taking</small></label>
+    <label><input type="radio" name="arm" value="enhanced" checked>Enhanced cascade<small>Fillers, semantic end-of-turn, backchannel handling</small></label>
+    <label><input type="radio" name="arm" value="gpt_live">GPT-Live<small>Full-duplex speech-to-speech model (≈ $0.05/min)</small></label>
+  </div>
+  <div class="row" style="margin-top:1rem">
+    <button id="start">Start call</button>
+    <div class="meter" title="mic level"><div id="mic"></div></div>
+    <span id="status">Idle. Use headphones for the cleanest test.</span>
+  </div>
+</div>
+
+<div class="card">
+  <strong>Agent transcript</strong>
+  <div id="log"></div>
+</div>
+
+<div class="card">
+  <strong>Things to try</strong>
+  <ul class="tips">
+    <li>"Tell me about NVIDIA." Companies: NVIDIA, AMD, Apple, Microsoft, Intel, Alphabet, TSMC.</li>
+    <li>Pause mid-sentence: "Can you tell me about… [2 s] …Advanced Micro Devices?" The agent should wait for you.</li>
+    <li>Say "mm-hmm" while it answers. The agent should keep talking.</li>
+    <li>Interrupt with "Actually, do AMD instead." The agent should stop quickly and switch.</li>
+    <li>"Tell me about Alphabet." It should ask which share class, then answer "Class A".</li>
+    <li>"Tell me about TSMC." It should say the data isn't available rather than invent numbers.</li>
+  </ul>
+</div>
+
+<script>
+const RATE = 24000, FRAME = 480;  // 20 ms of 24 kHz PCM16, matching the server
+
+const worklets = `
+class Capture extends AudioWorkletProcessor {
+  constructor() { super(); this.step = sampleRate / ${RATE}; this.pos = 0; this.prev = 0; this.buf = new Int16Array(${FRAME}); this.n = 0; this.level = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) this.level = Math.max(this.level * 0.999, Math.abs(ch[i]));
+    // linear-interpolation resampler from sampleRate down to 24 kHz
+    while (this.pos < ch.length) {
+      const i = Math.floor(this.pos), f = this.pos - i;
+      const a = i === 0 ? this.prev : ch[i - 1], b = ch[i];
+      const s = Math.max(-1, Math.min(1, a + (b - a) * f));
+      this.buf[this.n++] = s * 32767;
+      if (this.n === ${FRAME}) { this.port.postMessage({ pcm: this.buf.buffer, level: this.level }, [this.buf.buffer]); this.buf = new Int16Array(${FRAME}); this.n = 0; }
+      this.pos += this.step;
+    }
+    this.pos -= ch.length; this.prev = ch[ch.length - 1];
+    return true;
+  }
+}
+class Playback extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.q = []; this.cur = null; this.idx = 0; this.frac = 0; this.step = ${RATE} / sampleRate; this.queued = 0;
+    this.port.onmessage = (e) => {
+      const s = new Int16Array(e.data), f = new Float32Array(s.length);
+      for (let i = 0; i < s.length; i++) f[i] = s[i] / 32768;
+      this.q.push(f); this.queued += f.length;
+      while (this.queued > ${RATE} * 0.4 && this.q.length > 1) this.queued -= this.q.shift().length;  // cap latency
+    };
+  }
+  next() { if (this.cur && this.idx < this.cur.length) return this.cur[this.idx++];
+           this.cur = this.q.shift() || null; this.idx = 0; if (!this.cur) return 0; this.queued -= this.cur.length; return this.cur[this.idx++]; }
+  process(_, outputs) {
+    const out = outputs[0][0];
+    for (let i = 0; i < out.length; i++) {
+      this.frac += this.step;
+      while (this.frac >= 1) { this.last = this.next(); this.frac -= 1; }
+      out[i] = this.last || 0;
+    }
+    return true;
+  }
+}
+registerProcessor('capture', Capture);
+registerProcessor('playback', Playback);
+`;
+
+const $ = (id) => document.getElementById(id);
+let ctx, ws, stream, timer, t0;
+
+function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }
+
+function renderLog(events) {
+  $('log').innerHTML = '';
+  let live = null;
+  for (const e of events) {
+    if (e.kind === 'live') {  // GPT-Live transcript arrives as word deltas: join them into one line per gap
+      if (live && e.t_ms - live.end < 1500) { live.el.lastChild.textContent += e.text; live.end = e.t_ms; continue; }
+      const el = document.createElement('div'); el.className = 'ev';
+      el.innerHTML = `<span class="tag">${(e.t_ms / 1000).toFixed(1)}s</span><span></span>`;
+      el.lastChild.textContent = e.text.trimStart(); $('log').appendChild(el); live = { el, end: e.t_ms };
+      continue;
+    }
+    const el = document.createElement('div'); el.className = 'ev';
+    el.innerHTML = `<span class="tag">${(e.t_ms / 1000).toFixed(1)}s · ${e.kind}</span><span></span>`;
+    el.lastChild.textContent = e.text; $('log').appendChild(el);
+  }
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+async function start() {
+  const arm = document.querySelector('input[name=arm]:checked').value;
+  $('start').disabled = true; $('log').innerHTML = '';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch (e) { setStatus('Microphone blocked: ' + e.message, 'err'); $('start').disabled = false; return; }
+  ctx = new AudioContext({ latencyHint: 'interactive' });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklets], { type: 'application/javascript' })));
+  const capture = new AudioWorkletNode(ctx, 'capture');
+  const playback = new AudioWorkletNode(ctx, 'playback', { outputChannelCount: [1] });
+  ctx.createMediaStreamSource(stream).connect(capture);
+  playback.connect(ctx.destination);
+
+  ws = new WebSocket(`ws://${location.host}/ws?arm=${arm}`);
+  ws.binaryType = 'arraybuffer';
+  let ready = false;
+  capture.port.onmessage = (e) => {
+    $('mic').style.width = Math.min(100, e.data.level * 300) + '%';
+    if (ready && ws.readyState === 1) ws.send(e.data.pcm);
+  };
+  ws.onopen = () => {
+    t0 = Date.now(); setStatus(`Connecting ${arm}… wait before speaking`);
+    $('start').textContent = 'End call'; $('start').className = 'stop'; $('start').disabled = false; $('start').onclick = stop;
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== 'string') { playback.port.postMessage(e.data, [e.data]); return; }
+    const m = JSON.parse(e.data);
+    if (m.type === 'ready') { ready = true; setStatus(`${arm} · connected, speak now`); }
+    else if (m.type === 'text') renderLog(m.log);
+    else if (m.type === 'status') setStatus(`${arm} · ${(m.t_ms / 1000).toFixed(0)}s · ${m.busy ? 'thinking…' : 'listening'}`);
+    else if (m.type === 'error') setStatus('Error: ' + m.message, 'err');
+    else if (m.type === 'ended') setStatus(`Call ended (${m.reason}).`);
+  };
+  ws.onclose = (e) => { if (e.reason) setStatus('Closed: ' + e.reason, 'err'); cleanup(); };
+  ws.onerror = () => setStatus('Connection failed. Is `python -m backend.demo` running?', 'err');
+}
+
+function cleanup() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = null; $('mic').style.width = '0';
+  $('start').textContent = 'Start call'; $('start').className = ''; $('start').disabled = false; $('start').onclick = start;
+}
+
+function stop() { if (ws) ws.close(); cleanup(); if (!$('status').classList.contains('err')) setStatus('Call ended.'); }
+
+$('start').onclick = start;
+</script>
+</body>
+</html>

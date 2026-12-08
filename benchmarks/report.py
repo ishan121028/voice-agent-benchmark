@@ -30,7 +30,7 @@ def render(summary: dict[str, dict[str, Any]], results: list[dict[str, Any]], me
     lines += [f"- Mode: `{meta.get('mode')}` (providers: {meta.get('providers')})",
               f"- Scenarios: {', '.join(meta.get('scenarios', []))} × {meta.get('reps')} reps; audio: {meta.get('audio')}",
               f"- Spend: ${meta.get('openai_usd', 0):.4f} OpenAI (≈ ₹{meta.get('openai_inr', 0):.2f}); "
-              f"Cartesia chars: {meta.get('tts_chars', 0)}"]
+              f"TTS chars ({(meta.get('providers') or {}).get('tts', '-')}): {meta.get('tts_chars', 0)}"]
     if meta.get("aborted"):
         lines.append(f"- **Stopped early** after {meta.get('completed_runs')} runs: {meta['aborted']}")
     if meta.get("mode") == "fake":

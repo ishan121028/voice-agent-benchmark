@@ -85,6 +85,8 @@ uv run python -m benchmarks.run --mode live --reps 3 --max-usd 5     # full matr
 
 Cost, using list prices that can be overridden in `.env`: GPT-Live costs $0.05/min while the session is open. The estimator assumes 60 s per scenario, so about $0.35 for one pass over all 7 scenarios. Transcription costs $0.003/min. Cartesia bills its own credits. The full matrix (3 arms × 7 scenarios × 3 reps) is estimated at about $1.10 of OpenAI spend. One pass of the two cascade arms over all 7 scenarios uses about 10k Cartesia characters (≈ credits), so the free tier covers only about one pass.
 
+`--tts openai` swaps Cartesia for OpenAI `gpt-4o-mini-tts` (about $0.015 per 1k characters, billed to OpenAI and counted in `--max-usd`). Prosody is then passed as a spoken-style instruction. Because this changes the cascade voice, don't mix runs that use Cartesia and runs that use OpenAI TTS in one comparison.
+
 If a provider runs out of credit or quota, the run stops instead of scoring every later run as a failure. `report.md` and `summary.json` are still written for the runs completed so far. To re-score saved runs after a metric change, with no API calls: `uv run python -m benchmarks.rescore results/NAME [--reps 0]`.
 
 ### First live results
@@ -106,6 +108,18 @@ One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of
 - **Turn-taking:** the enhanced cascade matched GPT-Live on pauses, backchannels and echo. The baseline cut the user off, stopped for "mm-hmm", and interrupted itself on its own echo.
 - **Transcription:** the cascade failures that remain are mishearings of short clips ("Is Apple a buy?" was heard as "Is Ava a boy?").
 
+## Try it in the browser
+
+```bash
+uv run python -m backend.demo --tts openai   # then open http://127.0.0.1:8765
+```
+
+Choose an arm, press **Start call**, wait for "speak now", and talk. The page streams your mic to the same `VoiceAgent` code that the benchmark uses. It plays the reply and shows a live transcript. Use headphones, because speaker echo can trigger barge-in.
+
+- `--tts openai` is needed for the cascade arms while Cartesia has no credit. Omit it to use Cartesia.
+- `--llm rule` uses the deterministic planner for research, which costs nothing. Speech recognition and GPT-Live still use OpenAI.
+- `--max-minutes N` hard-caps each call (default 3). GPT-Live costs about $0.05/min.
+- The server listens on localhost only. Traces go to `results/demo/`.
 
 ## How step 1 works
 

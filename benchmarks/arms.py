@@ -14,7 +14,7 @@ from backend.voice.cascade import CascadeAgent, DelayedLLM, make_config
 from backend.voice.clock import Clock
 from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, WebSocketLiveConnection
 from backend.voice.stt import FakeSTT, OpenAIRealtimeSTT, ScriptOracle
-from backend.voice.tts import CartesiaTTS, FakeTTS
+from backend.voice.tts import CartesiaTTS, FakeTTS, OpenAITTS
 
 from .cost import Providers
 
@@ -44,7 +44,7 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
     if arm in ("baseline", "enhanced"):
         stt = (OpenAIRealtimeSTT() if providers.stt == "openai"
                else FakeSTT(oracle, clock, latency_ms=timings.stt_latency_ms))
-        tts = (CartesiaTTS() if providers.tts == "cartesia"
+        tts = (CartesiaTTS() if providers.tts == "cartesia" else OpenAITTS() if providers.tts == "openai"
                else FakeTTS(clock, first_chunk_ms=timings.tts_first_chunk_ms, ms_per_char=timings.tts_ms_per_char))
         return CascadeAgent(make_config(arm, **(overrides or {})), service_factory=service_factory, stt=stt,
                             tts=tts, clock=clock)

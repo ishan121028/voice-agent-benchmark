@@ -64,7 +64,7 @@ def resolve_providers(args: argparse.Namespace) -> Providers:
 
 
 def uses_paid_api(p: Providers) -> bool:
-    return p.stt == "openai" or p.tts == "cartesia" or p.llm == "openai" or p.live == "openai"
+    return p.stt == "openai" or p.tts in ("cartesia", "openai") or p.llm == "openai" or p.live == "openai"
 
 
 async def run_all(*, arms: list[str], scenarios: list[Scenario], reps: int, providers: Providers, speed: float,
@@ -149,7 +149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--reps", type=int, default=1)
     p.add_argument("--mode", choices=["fake", "live"], default="fake")
     p.add_argument("--stt", choices=["fake", "openai"])
-    p.add_argument("--tts", choices=["fake", "cartesia"])
+    p.add_argument("--tts", choices=["fake", "cartesia", "openai"])
     p.add_argument("--llm", choices=["rule", "openai"])
     p.add_argument("--live", choices=["fake", "openai"])
     p.add_argument("--audio", choices=["synthetic", "say"], default=None,

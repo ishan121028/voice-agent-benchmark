@@ -188,3 +188,54 @@ class CartesiaTTS:
             await asyncio.gather(self._recv_task, return_exceptions=True)
         if self._ws is not None:
             await self._ws.close()
+
+
+class OpenAITTS:
+    """OpenAI speech (gpt-4o-mini-tts), streamed as raw 24 kHz PCM16. An alternative to Cartesia."""
+
+    def __init__(self, *, api_key: str | None = None, model: str | None = None, voice: str | None = None,
+                 timeout_s: float = 15.0, client: Any = None) -> None:
+        self.model = model or os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
+        self.voice = voice or os.getenv("OPENAI_TTS_VOICE", "coral")
+        self.timeout_s = timeout_s
+        self.chars = 0
+        self._api_key = api_key
+        self._client = client
+
+    async def start(self) -> None:
+        if self._client is None:
+            from openai import AsyncOpenAI
+
+            self._client = AsyncOpenAI(api_key=self._api_key or os.getenv("OPENAI_API_KEY"))
+
+    @staticmethod
+    def instructions(style: Style | None) -> str:
+        parts = ["Speak naturally, like a friendly research assistant on a phone call."]
+        if style and style.speed is not None:
+            parts.append("Speak a little faster." if style.speed > 1.05 else
+                         "Speak a little slower." if style.speed < 0.95 else "")
+        if style and style.emotion:
+            parts.append(f"Tone: {style.emotion}.")
+        return " ".join(p for p in parts if p)
+
+    async def stream(self, text: str, style: Style | None = None) -> AsyncIterator[bytes]:
+        if self._client is None:
+            await self.start()
+        self.chars += len(text)
+        carry = b""
+        try:
+            async with self._client.audio.speech.with_streaming_response.create(
+                    model=self.model, voice=self.voice, input=text, response_format="pcm",
+                    instructions=self.instructions(style), timeout=self.timeout_s) as resp:
+                async for chunk in resp.iter_bytes():
+                    data = carry + chunk
+                    cut = len(data) - len(data) % 2  # keep PCM16 samples whole across chunks
+                    carry = data[cut:]
+                    if cut:
+                        yield data[:cut]
+        except Exception as exc:  # cancellation is a BaseException and passes through
+            raise TTSError(f"OpenAI TTS failed: {exc}") from exc
+
+    async def close(self) -> None:
+        if self._client is not None and hasattr(self._client, "close"):
+            await self._client.close()
