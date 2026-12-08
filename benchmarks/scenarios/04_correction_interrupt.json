@@ -4,7 +4,7 @@
   "turns": [
     {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "How is Nvidia doing?"}],
      "expect": {"mentions": ["NVIDIA"], "answer_marker": "revenue"}},
-    {"id": "fix", "trigger": {"on": "answer_start", "delay_ms": 1000},
+    {"id": "fix", "trigger": {"on": "answer_start", "delay_ms": 1000, "timeout_ms": 45000},
      "segments": [{"text": "No, sorry, I meant AMD."}],
      "expect": {"stop": true, "mentions": ["Advanced Micro Devices|AMD"], "answer_marker": "revenue"}}
   ]
