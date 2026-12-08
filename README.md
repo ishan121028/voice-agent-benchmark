@@ -49,6 +49,7 @@ Enhanced cascade (`backend/voice/cascade.py`, `ENHANCED`):
 - **Fast relay prefix** (after RelayS2S): a small, non-reasoning model (`gpt-4o-mini`, `OPENAI_PREFIX_MODEL`) writes a few opening words ("Alright, Apple's margins."). They are generated during the probe, and their speech streams into playback from the first chunk. A cached **instant opener** ("Okay.", "Right.", "Sure.", "Alright.", rotating) plays the moment the turn ends, covering the prefix model's 0.7–1.2 s; the model is told it was said and writes only what follows ("Okay." → "Nvidia."; "Sure." → "AMD it is."). A rule verifier rejects figures, questions, stalling phrases and anything over eight words. The main LLM is told an opener was spoken, so it skips its preamble and leads with the headline. Offline, a rule-based stand-in is used.
 - **Smart Turn** (optional, `--turn smart`): Pipecat's Smart Turn v3.2 audio model (about 7 ms on CPU) is *fused* with the text rule. Text that sounds unfinished always waits; otherwise the audio must reach P(done) ≥ 0.15. On its own it was unreliable on our test speech, so it only vetoes.
 - **emotion2vec** (optional, `--emotion emotion2vec`): emotion2vec+ base classifies the turn audio (about 45 ms on CPU). It runs while STT finishes, and confident angry, sad or happy labels are added to the voice cues.
+- **Emotion from the model that writes the words** (after ParalinGPT, Lin et al., ICASSP 2024, [arXiv:2312.15316](https://arxiv.org/abs/2312.15316)): every LLM message starts with a serialized tag `<<user=STATE; reply=STYLE>>`. The model first judges how the user feels (from their words, the history and the voice cues), then picks how its reply should sound, then writes the reply. Earlier turns keep their tags in the history. The tag is stripped before grounding and speech, and TTS speaks the whole reply in that one style (`backend/core/paralinguistics.py`). This replaced per-sentence emotion guesses, which made one answer swing between moods. The paper fine-tunes one model on all three tasks; we prompt instead.
 - **Agent backchannels**: "mm-hmm" during long user turns.
 - **History truncation**: after an interruption, the assistant's history keeps only the words actually heard.
 
@@ -114,7 +115,20 @@ One full live pass on 2026-12-08: 7 scenarios × 3 arms × 1 rep, about $0.57 of
 - **Turn-taking:** the enhanced cascade matched GPT-Live on pauses, backchannels and echo. The baseline cut the user off, stopped for "mm-hmm", and interrupted itself on its own echo.
 - **Transcription:** the cascade failures that remain are mishearings of short clips ("Is Apple a buy?" was heard as "Is Ava a boy?").
 
-## Try it in the browser
+## The founder app (sign-in, memory, Cascade vs Live)
+
+```bash
+uv run python -m backend.app      # then open http://127.0.0.1:8080
+```
+
+A small website for using the agent day to day. Sign in, choose **Cascade** (the enhanced arm) or **Live** (GPT-Live), and talk.
+
+- **Accounts:** the first account needs no invite. After that, sign-up needs `INVITE_CODE`. Passwords are stored as scrypt hashes, and repeated failed sign-ins are slowed down.
+- **Memory:** say "Remember I own AMD" during a call, or add notes on the page. The agent reads them at the start of every call (both modes) and can update them with `remember` and `forget` tools. Companies discussed are saved when a call ends. Memory is context only, never evidence: figures still come from SEC data or prices with citations.
+- **Limits:** `MAX_CALL_MINUTES`, `CASCADE_MINUTES_PER_DAY` and `LIVE_MINUTES_PER_DAY` per person.
+- Data lives in `APP_DB` (SQLite, default `data/app.db`). See [docs/deploy.md](docs/deploy.md) for Docker and HTTPS.
+
+## Try it in the browser (benchmark demo)
 
 ```bash
 uv run python -m backend.demo --tts openai   # then open http://127.0.0.1:8765

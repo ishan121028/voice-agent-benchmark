@@ -77,6 +77,9 @@ class CascadeConfig:
     # With relay_prefix: a pre-synthesized acknowledgement word played the instant the turn ends; the prefix
     # model is told it was said and writes only what follows ("Okay." + "Nvidia, let's see.").
     instant_openers: tuple[str, ...] = ()
+    # ParalinGPT-style serialized prediction: the LLM tags each message with the user's state and its reply style,
+    # and the reply style sets one emotion for the whole spoken reply (see backend/core/paralinguistics.py).
+    paralinguistic: bool = False
     preroll_ms: int = 200
 
 
@@ -99,6 +102,7 @@ ENHANCED = CascadeConfig(
     preemptive=True,
     relay_prefix=True,
     instant_openers=("Okay.", "Right.", "Sure.", "Alright."),
+    paralinguistic=True,
 )
 PRESETS = {"baseline": BASELINE, "enhanced": ENHANCED}
 
@@ -201,11 +205,14 @@ class AgentEvent:
 class CascadeAgent:
     def __init__(self, config: CascadeConfig, *, service_factory: ServiceFactory, stt: STTStream, tts: TTS,
                  clock: Clock, session_id: str = "voice", turn_detector: TurnDetector | None = None,
-                 emotion_model: EmotionModel | None = None, prefix_model: PrefixModel | None = None) -> None:
+                 emotion_model: EmotionModel | None = None, prefix_model: PrefixModel | None = None,
+                 phrase_cache: dict[str, bytes] | None = None) -> None:
+        """`phrase_cache` can be shared between calls with the same voice, so fixed phrases are synthesized once."""
         self.config, self.name = config, config.name
         self.clock, self.stt, self.tts, self.session_id = clock, stt, tts, session_id
-        self.service = (service_factory(self._on_service_event, stream=True) if config.stream_answers
-                        else service_factory(self._on_service_event))
+        extra = {"paralinguistic": True} if config.paralinguistic else {}
+        self.service = (service_factory(self._on_service_event, stream=True, **extra) if config.stream_answers
+                        else service_factory(self._on_service_event, **extra))
         self.speaker = Speaker()
         self.vad = EnergyVAD(config.vad_threshold_db, config.echo_guard_db)
         self.endpoint = (SemanticEndpoint(config.probe_silence_ms, config.max_silence_ms)
@@ -217,7 +224,7 @@ class CascadeAgent:
             maxlen=max(1, config.preroll_ms // 20))
         self._tasks: set[asyncio.Task] = set()
         self._busy_tasks: set[asyncio.Task] = set()
-        self._cache: dict[str, bytes] = {}
+        self._cache: dict[str, bytes] = phrase_cache if phrase_cache is not None else {}
         # user turn state
         self._stt_open = False
         self._commits: list[asyncio.Task[str]] = []
@@ -237,6 +244,7 @@ class CascadeAgent:
         self._cue_model = VoiceCues()
         self._level = TurnLevel()
         self._cues: Cues | None = None  # cues of the turn being answered
+        self._feeling: tuple[int, str | None] = (-1, None)  # (seq, predicted reply style) of the current reply
         self._last_queued_ms = 0.0  # when agent audio was last queued
         self._fillers_left = list(config.fillers)
         self._said: dict[int, list[Segment]] = {}  # streamed sentences per response sequence
@@ -255,17 +263,22 @@ class CascadeAgent:
     async def start(self) -> None:
         await self.stt.start()
         await self.tts.start()
-        if self.config.agent_backchannel:
-            style = style_for(self.config.backchannel_text, "filler") if self.config.prosody else None
-            self._cache["backchannel"] = await synthesize_all(self.tts, self.config.backchannel_text, style)
-        if self.config.filler_after_ms is not None:
-            for text in self.config.fillers:
-                style = style_for(text, "filler") if self.config.prosody else None
-                self._cache[f"filler:{text}"] = await synthesize_all(self.tts, text, style)
+        await self.warm_phrases()
+
+    async def warm_phrases(self) -> None:
+        """Synthesize the fixed phrases (backchannel, fillers, openers) that aren't cached yet."""
+        cfg = self.config
+        wanted: list[tuple[str, str, Style | None]] = []
+        if cfg.agent_backchannel:
+            wanted.append(("backchannel", cfg.backchannel_text,
+                           style_for(cfg.backchannel_text, "filler") if cfg.prosody else None))
+        if cfg.filler_after_ms is not None:
+            wanted += [(f"filler:{t}", t, style_for(t, "filler") if cfg.prosody else None) for t in cfg.fillers]
         if self.prefix_model is not None:
-            for text in self.config.instant_openers:
-                self._cache[f"opener:{text}"] = await synthesize_all(self.tts, text, _PREFIX_STYLE
-                                                                     if self.config.prosody else None)
+            wanted += [(f"opener:{t}", t, _PREFIX_STYLE if cfg.prosody else None) for t in cfg.instant_openers]
+        for key, text, style in wanted:
+            if key not in self._cache:
+                self._cache[key] = await synthesize_all(self.tts, text, style)
 
     async def stop(self) -> None:
         self._drop_ahead("stopped")
@@ -633,8 +646,14 @@ class CascadeAgent:
 
     # ------------------------------------------------------------------ response
     def _style(self, text: str, kind: str) -> Style | None:
-        style = style_for(text, kind) if self.config.prosody else None
-        return self._cues.apply(style) if self._cues else style
+        return self._finish_style(style_for(text, kind) if self.config.prosody else None)
+
+    def _finish_style(self, style: Style | None) -> Style | None:
+        style = self._cues.apply(style) if self._cues else style
+        seq, feeling = self._feeling
+        if feeling and seq == self._seq:
+            style = replace(style or Style(), feeling=feeling)
+        return style
 
     def _on_service_event(self, kind: str, payload: dict[str, Any]) -> None:
         sid = payload.get("session_id")
@@ -645,6 +664,10 @@ class CascadeAgent:
         self._handle_service_event(kind, payload)
 
     def _handle_service_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "tone":
+            self._feeling = (self._seq, payload.get("reply"))
+            self._event("tone", user=payload.get("user"), reply=payload.get("reply"))
+            return
         if kind == "say" and self.config.stream_answers:
             self._say(payload)
             return
@@ -655,7 +678,7 @@ class CascadeAgent:
         self._ack_said = (seq, payload.get("text", ""))
         seg = self.speaker.open("ack", payload.get("text", ""))
         style = Style(speed=1.05, emotion="content") if self.config.prosody else None
-        self._spawn(self._stream_into(seg, seq, self._cues.apply(style) if self._cues else style), "ack")
+        self._spawn(self._stream_into(seg, seq, self._finish_style(style)), "ack")
 
     def _say(self, payload: dict[str, Any]) -> None:
         """One grounded sentence of a streaming reply: queue it now, synthesize with bounded lookahead."""

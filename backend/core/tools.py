@@ -13,6 +13,7 @@ from .evidence import Evidence, ProviderError, Snapshot
 
 if TYPE_CHECKING:
     from .market import MarketProvider
+    from .memory import UserMemory
 
 Metric = Literal[
     "revenue", "revenue_yoy_pct", "net_income", "operating_income", "gross_profit",
@@ -47,6 +48,22 @@ ExplainableMetric = Literal[tuple(METRIC_DEFINITIONS)]  # type: ignore[valid-typ
 
 class ResolveCompanyArgs(BaseModel):
     query: str = Field(min_length=1, max_length=120, description="Company name or ticker as the user said it.")
+
+
+class RememberArgs(BaseModel):
+    note: str = Field(min_length=2, max_length=200, description="The note, in the third person.")
+
+
+class RememberResult(BaseModel):
+    saved: str
+
+
+class ForgetArgs(BaseModel):
+    about: str = Field(min_length=2, max_length=80, description="Words from the note to delete, e.g. 'Apple'.")
+
+
+class ForgetResult(BaseModel):
+    removed: list[str]
 
 
 class CompanyCandidate(BaseModel):
@@ -237,7 +254,8 @@ def calculate(args: CalculateArgs, known: ToolContext) -> CalculateResult:
     return CalculateResult(evidence=[ev], expression=expr)
 
 
-def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = None) -> dict[str, ToolSpec]:
+def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = None,
+                memory: "UserMemory | None" = None) -> dict[str, ToolSpec]:
     from .market import history_evidence, quote_evidence
 
     async def resolve(args: ResolveCompanyArgs, _: ToolContext) -> ResolveCompanyResult:
@@ -327,6 +345,30 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
                 args_model=GetPriceHistoryArgs,
                 run=history,
                 ack="Checking how {name}'s shares have moved.",
+            ),
+        ]
+    if memory is not None:
+        async def remember(args: RememberArgs, _: ToolContext) -> RememberResult:
+            return RememberResult(saved=memory.remember(args.note).text)
+
+        async def forget(args: ForgetArgs, _: ToolContext) -> ForgetResult:
+            return ForgetResult(removed=memory.forget(args.about))
+
+        specs += [
+            ToolSpec(
+                name="remember",
+                description="Save a short note about the user for future calls: their name, companies they own or "
+                            "follow, or how they like answers. Use when they share something lasting or ask you to "
+                            "remember it. Write it in the third person, e.g. 'Owns AMD and Apple shares'.",
+                args_model=RememberArgs,
+                run=remember,
+            ),
+            ToolSpec(
+                name="forget",
+                description="Delete saved notes about the user that contain these words, when they ask you to forget "
+                            "something.",
+                args_model=ForgetArgs,
+                run=forget,
             ),
         ]
     return {s.name: s for s in specs}

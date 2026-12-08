@@ -19,6 +19,7 @@ from .evidence import Evidence
 from .grounding import CITATION, SentenceGate, check_answer
 from .jobs import JobFailedError, JobManager
 from .llm import SYSTEM_PROMPT, VALIDATOR_PREFIX, ReasoningLLM, ToolCall
+from . import paralinguistics
 from .policy import Rejection, validate_tool_call
 from .tools import EvidenceListResult, FetchEvidenceResult, ResolveCompanyResult, ToolSpec
 from .trace import Tracer
@@ -48,6 +49,7 @@ class ResearchState(TypedDict, total=False):
     opener_spoken: bool  # the voice layer speaks its own opening line (fast prefix); skip preambles and acks
     streamed: list[str] | None  # sentences of the latest draft already voiced (streaming only)
     stream_failed: bool  # the latest draft had a sentence that failed grounding mid-stream
+    attributes: dict[str, str] | None  # serialized paralinguistic prediction for this turn: {user, reply}
 
 
 @dataclass
@@ -60,6 +62,9 @@ class WorkflowDeps:
     on_event: Callable[[str, dict[str, Any]], None] = field(default=lambda _t, _p: None)
     # Stream drafts sentence by sentence through a grounding gate, emitting ("say", {revision, text}) events.
     stream: bool = False
+    # ParalinGPT-style tags: the model predicts the user's state and its reply style before each message.
+    paralinguistic: bool = False
+    memory_prompt: Callable[[], str | None] | None = None  # long-term memory about the user, recalled every turn
 
 
 def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
@@ -84,7 +89,15 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             "stale_ids": state.get("stale_ids", []), "company": state.get("company"),
             "voice_cues": state.get("voice_cues"), "preamble_spoken": bool(state.get("opener_spoken")),
             "opener_spoken": bool(state.get("opener_spoken")), "streamed": None, "stream_failed": False,
+            "attributes": None,
         }
+
+    def history_content(m: dict[str, Any]) -> str:
+        """Earlier replies keep their paralinguistic tag, so the model conditions on the dialogue's attributes."""
+        attrs = m.get("attributes")
+        if deps.paralinguistic and attrs and m["role"] == "assistant":
+            return f"{paralinguistics.Attributes(**attrs).tag()} {m['content']}"
+        return m["content"]
 
     def context_message(state: ResearchState) -> dict[str, str]:
         resolved = ", ".join(f"{t} ({c['name']})" for t, c in state["resolved"].items()) or "none"
@@ -94,6 +107,9 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         if state.get("opener_spoken"):
             content += (" A short opening line has already been spoken to the user this turn: call tools without"
                         " a preamble and start the answer directly with the headline.")
+        memory = deps.memory_prompt() if deps.memory_prompt else None
+        if memory:
+            content += " " + memory
         return {"role": "system", "content": content}
 
     async def reason(state: ResearchState) -> Command:
@@ -102,23 +118,44 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             return Command(goto="fallback")
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
+            *([{"role": "system", "content": paralinguistics.PROMPT}] if deps.paralinguistic else []),
             context_message(state),
-            *({"role": m["role"], "content": m["content"]} for m in state["history"]),
+            *({"role": m["role"], "content": history_content(m)} for m in state["history"]),
             *state["scratch"],
         ]
+        seen: list[paralinguistics.Attributes] = []
+
+        def on_attributes(attrs: paralinguistics.Attributes) -> None:
+            seen.append(attrs)
+            deps.on_event("tone", {"session_id": state["session_id"], "revision": state["revision"],
+                                   "user": attrs.user, "reply": attrs.reply})
+
         gate = None
         if deps.stream:
             known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
             gate = SentenceGate(known, lambda text: deps.on_event("say", {"session_id": state["session_id"], "revision": state["revision"], "text": text}))
+            feed = gate.feed
+            stripper = None
+            if deps.paralinguistic:
+                stripper = paralinguistics.TagStripper(gate.feed, on_attributes)
+                feed = stripper.feed
             if getattr(deps.llm, "streams", False):
-                resp = await deps.llm.complete(messages, tool_schemas, on_text=gate.feed)
+                resp = await deps.llm.complete(messages, tool_schemas, on_text=feed)
             else:
                 resp = await deps.llm.complete(messages, tool_schemas)
-                gate.feed(resp.content or "")
+                feed(resp.content or "")
+            if stripper is not None:
+                stripper.finish()
             if not (resp.tool_calls and state.get("opener_spoken")):
                 gate.finish()  # with an opener already spoken, a held-back tool-call preamble is dropped
         else:
             resp = await deps.llm.complete(messages, tool_schemas)
+        attrs = None
+        if deps.paralinguistic:
+            attrs, resp.content = paralinguistics.parse(resp.content)
+            if attrs is not None and not seen:
+                on_attributes(attrs)
+            attrs = seen[-1] if seen else attrs
         emit(state, "llm_call", model=resp.model, latency_ms=round(resp.latency_ms, 1), usage=resp.usage,
              first_token_ms=None if resp.first_token_ms is None else round(resp.first_token_ms, 1),
              streamed=None if gate is None else len(gate.spoken),
@@ -130,6 +167,9 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 for c in resp.tool_calls
             ]
         update: dict[str, Any] = {"scratch": [*state["scratch"], assistant], "llm_calls": state["llm_calls"] + 1}
+        if attrs is not None:
+            update["attributes"] = {"user": attrs.user, "reply": attrs.reply}
+            emit(state, "paralinguistics", user=attrs.user, reply=attrs.reply)
         if gate is not None:
             if resp.tool_calls:
                 update["preamble_spoken"] = state.get("preamble_spoken", False) or bool(gate.spoken)
@@ -267,7 +307,10 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         resp["revision"] = state["revision"]
         emit(state, "turn_response", status=resp["status"], source=resp["source"], spoken_text=resp["spoken_text"],
              cited_ids=resp["cited_ids"], llm_calls=state["llm_calls"], tool_calls=state["tool_calls"])
-        history = [*state["history"], {"role": "assistant", "content": resp["spoken_text"], "revision": state["revision"]}]
+        entry = {"role": "assistant", "content": resp["spoken_text"], "revision": state["revision"]}
+        if state.get("attributes"):
+            resp["tone"] = entry["attributes"] = state["attributes"]
+        history = [*state["history"], entry]
         return {"response": resp, "history": history, "phase": transition(state, "RESPOND")}
 
     graph = StateGraph(ResearchState)

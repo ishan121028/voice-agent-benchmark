@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research Voice Agent</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <b>Research Voice Agent</b>
+  <span><span id="who" class="muted"></span> <button class="link" id="logout">Sign out</button></span>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>Talk to your agent</h2>
+      <div class="modes">
+        <label class="mode"><input type="radio" name="mode" value="cascade" checked>
+          <b>Cascade</b><span class="muted">Listens, thinks, then speaks. Warmer voice.</span>
+          <span class="muted" id="left-cascade"></span></label>
+        <label class="mode"><input type="radio" name="mode" value="live">
+          <b>Live</b><span class="muted">One model that listens and talks at once.</span>
+          <span class="muted" id="left-live"></span></label>
+      </div>
+      <div class="row">
+        <button id="call">Start call</button>
+        <div class="meter" title="Your microphone"><div id="mic"></div></div>
+      </div>
+      <p id="status" class="muted">Press Start call, allow the microphone, then just talk.</p>
+    </div>
+    <div class="card">
+      <h2>What the agent said</h2>
+      <div id="log"><p class="muted">Your conversation will show up here.</p></div>
+    </div>
+  </section>
+  <aside>
+    <div class="card">
+      <h2>Things to try</h2>
+      <ul class="tips">
+        <li>"Remember I own AMD and Apple."</li>
+        <li>Next call: "How are my stocks doing?"</li>
+        <li>"Call me Sam."</li>
+        <li>"Keep your answers short."</li>
+        <li>"What did we talk about last time?"</li>
+        <li>"Forget that I own Apple."</li>
+        <li>"What's Nvidia's share price today?"</li>
+        <li>"Compare AMD and Intel."</li>
+        <li>Cut in mid-answer: "Actually, do Microsoft."</li>
+        <li>Ask the same thing on Cascade, then on Live.</li>
+      </ul>
+      <p class="muted">Companies: Nvidia, AMD, Apple, Microsoft, Intel, Alphabet.</p>
+    </div>
+    <div class="card">
+      <h2>What I remember about you</h2>
+      <ul class="plain" id="notes"></ul>
+      <form id="add" class="row" style="margin-top:10px">
+        <input id="note" placeholder="Add something, e.g. I run a fintech startup" maxlength="200" style="margin:0">
+        <button type="submit">Add</button>
+      </form>
+      <p class="muted" style="margin-bottom:0">Companies we've discussed:</p>
+      <div id="topics"></div>
+    </div>
+    <div class="card">
+      <h2>Recent calls</h2>
+      <ul class="plain" id="calls"></ul>
+    </div>
+  </aside>
+</main>
+<script src="/static/voice.js"></script>
+</body>
+</html>

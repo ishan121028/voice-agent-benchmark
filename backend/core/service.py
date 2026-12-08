@@ -14,6 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from .jobs import JobManager, StaleJobError
 from .llm import ReasoningLLM
 from .market import DEFAULT_MARKET, FixtureMarket, MarketProvider
+from .memory import UserMemory
 from .tools import EvidenceProvider, build_tools
 from .trace import Tracer
 from .turns import classify_utterance
@@ -57,14 +58,17 @@ class ResearchService:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         market: MarketProvider | None = None,
         stream: bool = False,
+        memory: UserMemory | None = None,
+        paralinguistic: bool = False,
     ) -> None:
         if market is None and DEFAULT_MARKET.exists():
             market = FixtureMarket(today=today)
         self.tracer = tracer or Tracer()
         self.jobs = JobManager(self.tracer, timeout_s=job_timeout_s)
         self.graph = build_workflow(
-            WorkflowDeps(llm=llm, tools=build_tools(provider, market), jobs=self.jobs, tracer=self.tracer, today=today,
-                         on_event=on_event or (lambda _t, _p: None), stream=stream),
+            WorkflowDeps(llm=llm, tools=build_tools(provider, market, memory), jobs=self.jobs, tracer=self.tracer,
+                         today=today, on_event=on_event or (lambda _t, _p: None), stream=stream,
+                         paralinguistic=paralinguistic, memory_prompt=memory.prompt if memory else None),
             checkpointer=checkpointer or InMemorySaver(),
         )
         self._turns: dict[str, asyncio.Task] = {}
@@ -216,3 +220,8 @@ class ResearchService:
     async def history(self, session_id: str) -> list[dict[str, Any]]:
         snapshot = await self.graph.aget_state(self._config(session_id))
         return list(snapshot.values.get("history", []))
+
+    async def companies(self, session_id: str) -> list[str]:
+        """Names of the companies resolved this session, in the order they were first discussed."""
+        snapshot = await self.graph.aget_state(self._config(session_id))
+        return [c["name"] for c in (snapshot.values.get("resolved") or {}).values()]

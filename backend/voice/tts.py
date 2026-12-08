@@ -28,10 +28,17 @@ class Style:
     emotion: str | None = None  # neutral | calm | content | sad | angry ...
     volume: float | None = None  # 0.5-2.0
     tone: str | None = None  # free-text delivery note for instruction-following TTS (OpenAI), e.g. "calm, reassuring"
+    feeling: str | None = None  # the reply's predicted style for the whole turn (paralinguistics.REPLY_STYLES)
 
     def generation_config(self) -> dict[str, Any]:
-        return {k: v for k, v in (("speed", self.speed), ("emotion", self.emotion), ("volume", self.volume))
+        emotion = _CARTESIA_FEELING.get(self.feeling or "", self.emotion)
+        return {k: v for k, v in (("speed", self.speed), ("emotion", emotion), ("volume", self.volume))
                 if v is not None}
+
+
+# Cartesia's emotion labels closest to each reply style; one label for the whole reply keeps the voice steady.
+_CARTESIA_FEELING = {"neutral": "neutral", "warm": "content", "upbeat": "content", "reassuring": "calm",
+                     "serious": "calm", "apologetic": "sad"}
 
 
 class TTSError(RuntimeError):
@@ -217,6 +224,15 @@ class OpenAITTS:
                "Pacing: natural conversational pace, no dramatic pauses. "
                "Pronunciation: say figures, percentages and dates clearly.")
     _EMOTION_NOTES = {"calm": "Keep this line even and matter-of-fact."}  # "content"/"neutral": the persona already
+    # The reply's style, predicted once per turn by the model that wrote it (ParalinGPT-style serialization).
+    # Same note on every line of the reply, so the feeling holds across separately synthesized sentences.
+    FEELING_NOTES = {
+        "warm": "Emotion for this reply: warm and friendly, a gentle smile in the voice.",
+        "upbeat": "Emotion for this reply: quietly upbeat and positive, a little brighter, still composed.",
+        "reassuring": "Emotion for this reply: reassuring and patient; softer and unhurried, steady and kind.",
+        "serious": "Emotion for this reply: serious and measured; a little lower and slower, no smile.",
+        "apologetic": "Emotion for this reply: sincerely, gently apologetic; not dramatic.",
+    }
 
     @classmethod
     def instructions(cls, style: Style | None) -> str:
@@ -224,10 +240,14 @@ class OpenAITTS:
         if style and style.speed is not None:
             parts.append("Pace: a touch quicker." if style.speed > 1.05 else
                          "Pace: a touch slower." if style.speed < 0.95 else "")
-        if style and style.emotion:
-            parts.append(cls._EMOTION_NOTES.get(style.emotion, ""))
-        if style and style.tone:
-            parts.append(f"Adjust gently for the caller: {style.tone}.")
+        if style and style.feeling:
+            # The predicted reply style already accounts for how the caller sounded; one note, no mixed signals.
+            parts.append(cls.FEELING_NOTES.get(style.feeling, ""))
+        else:
+            if style and style.emotion:
+                parts.append(cls._EMOTION_NOTES.get(style.emotion, ""))
+            if style and style.tone:
+                parts.append(f"Adjust gently for the caller: {style.tone}.")
         return " ".join(p for p in parts if p)
 
     async def stream(self, text: str, style: Style | None = None) -> AsyncIterator[bytes]:

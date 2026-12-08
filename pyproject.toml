@@ -10,6 +10,8 @@ dependencies = [
     "openai>=1.60",
     "numpy>=2.5.5",
     "websockets>=17.4",
+    "starlette>=1.10.0",
+    "uvicorn>=0.56.0",
 ]
 
 [project.optional-dependencies]

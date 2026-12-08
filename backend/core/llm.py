@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from .answers import (FUNDAMENTALS, compose_comparison, compose_history, compose_quote, compose_summary,
                       pick_comparable)
+from . import paralinguistics
 from .evidence import Evidence
 
 VALIDATOR_PREFIX = "[validator]"
@@ -136,6 +137,8 @@ def _names(text: str) -> list[str]:
 
 
 OPENER_HINT = "opening line has already been spoken"
+CUES = re.compile(r"How the user sounded this turn: ([^.]+)\.")
+MEMO = re.compile(r"^(?:please\s+)?(remember|forget)\b[,:]?\s+(.+)$", re.I)
 PREFACE = re.compile(r"^Here's (?P<name>.+?), based on its SEC filings\.\s+(?P<first>\S)")
 LEGAL_SUFFIX = re.compile(r",? (?:Inc|Corp|Corporation|Ltd|Limited|Co)\.?$")
 
@@ -167,9 +170,16 @@ class RuleBasedLLM:
         if opener and resp.content and not resp.tool_calls:
             # as prompted: lead with the headline, folding the company name into it
             resp.content = PREFACE.sub(_headline, resp.content, count=1)
+        if resp.content and any(m["role"] == "system" and m.get("content") == paralinguistics.PROMPT for m in messages):
+            cues = next((c.group(1) for m in messages if m["role"] == "system"
+                         for c in [CUES.search(str(m.get("content", "")))] if c), None)
+            resp.content = f"{paralinguistics.rule_attributes(user_text, cues, resp.content).tag()} {resp.content}"
         return resp
 
     def _route(self, user_text: str, results: list[dict[str, Any]], available: set[str]) -> LLMResponse:
+        memo = MEMO.match(user_text.strip())
+        if memo and memo.group(1).lower() in available:
+            return self._memo(memo.group(1).lower(), memo.group(2), results)
         explain = EXPLAIN.search(user_text)
         if explain and "explain_metric" in available:
             return self._explain(explain.group(1), results)
@@ -180,6 +190,20 @@ class RuleBasedLLM:
         return self._overview(user_text, results)
 
     # --- intents -------------------------------------------------------------------------------
+
+    def _memo(self, tool: str, about: str, results: list[dict[str, Any]]) -> LLMResponse:
+        done = self._of(results, tool)
+        if not done:
+            about = about.strip().rstrip(".")
+            if tool == "remember":
+                about = re.sub(r"^(that )?I\b", "User", about, flags=re.I)
+                return self._call(tool_call("remember", note=about))
+            return self._call(tool_call("forget", about=re.sub(r"^(that|about)\s+", "", about, flags=re.I)))
+        if "error" in done[0]:
+            return self._say("Sorry, I couldn't save that just now.")
+        if tool == "remember":
+            return self._say("Got it, I'll remember that.")
+        return self._say("Done, I've forgotten that." if done[0]["removed"] else "I didn't have anything saved about that.")
 
     def _say(self, text: str) -> LLMResponse:
         return LLMResponse(model=self.model, content=text)

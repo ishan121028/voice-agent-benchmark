@@ -13,7 +13,8 @@ from backend.core.trace import Tracer
 from backend.voice.cascade import CascadeAgent, DelayedLLM, make_config
 from backend.voice.clock import Clock
 from backend.voice.emotion import Emotion2Vec
-from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, WebSocketLiveConnection
+from backend.voice.gpt_live import INSTRUCTIONS as LIVE_INSTRUCTIONS
+from backend.voice.gpt_live import FakeLiveConnection, GPTLiveAgent, WebSocketLiveConnection, session_config
 from backend.voice.relay import OpenAIPrefix, RuleBasedPrefix
 from backend.voice.stt import FakeSTT, OpenAIRealtimeSTT, ScriptOracle
 from backend.voice.tts import CartesiaTTS, FakeTTS, OpenAITTS
@@ -52,16 +53,21 @@ class FakeTimings:
 
 def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptOracle, snapshot: Snapshot,
                 timings: FakeTimings | None = None, trace_path: str | None = None,
-                overrides: dict[str, Any] | None = None, market: Any = None) -> Any:
-    """`market` is a MarketProvider for share prices; None means the frozen price snapshot."""
+                overrides: dict[str, Any] | None = None, market: Any = None, memory: Any = None,
+                phrase_cache: dict[str, bytes] | None = None) -> Any:
+    """`market` is a MarketProvider for share prices; None means the frozen price snapshot.
+    `memory` is a UserMemory: what the agent remembers about the caller across calls (None: no memory).
+    `phrase_cache` is shared between cascade calls so fixed phrases (fillers, openers) are synthesized once."""
     timings = timings or FakeTimings()
 
-    def service_factory(on_event: Callable[[str, dict[str, Any]], None], stream: bool = False) -> ResearchService:
+    def service_factory(on_event: Callable[[str, dict[str, Any]], None], stream: bool = False,
+                        paralinguistic: bool = False) -> ResearchService:
         provider = FixtureProvider(snapshot)
         llm = (OpenAIChatLLM() if providers.llm == "openai"
                else DelayedLLM(RuleBasedLLM(), clock, timings.llm_delay_ms))
         return ResearchService(llm, provider, today=provider.today, tracer=Tracer(trace_path),
-                               on_event=on_event, job_timeout_s=15.0, market=market, stream=stream)
+                               on_event=on_event, job_timeout_s=15.0, market=market, stream=stream,
+                               memory=memory, paralinguistic=paralinguistic)
 
     if arm in ("baseline", "enhanced"):
         stt = (OpenAIRealtimeSTT() if providers.stt == "openai"
@@ -76,8 +82,13 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
         if config.relay_prefix:
             prefix = OpenAIPrefix() if providers.llm == "openai" else RuleBasedPrefix(clock)
         return CascadeAgent(config, service_factory=service_factory, stt=stt, tts=tts, clock=clock,
-                            turn_detector=turn, emotion_model=emotion, prefix_model=prefix)
+                            turn_detector=turn, emotion_model=emotion, prefix_model=prefix,
+                            phrase_cache=phrase_cache)
     if arm == "gpt_live":
         conn = WebSocketLiveConnection() if providers.live == "openai" else FakeLiveConnection(oracle, clock)
-        return GPTLiveAgent(conn, service_factory=service_factory, clock=clock)
+        session = None
+        note = memory.prompt() if memory is not None else None
+        if note:  # GPT-Live greets and chats itself; research (with the same memory) is delegated
+            session = session_config(instructions=f"{LIVE_INSTRUCTIONS}\n{note}")
+        return GPTLiveAgent(conn, service_factory=service_factory, clock=clock, session=session)
     raise ValueError(f"unknown arm {arm!r}; choose from {ARMS}")

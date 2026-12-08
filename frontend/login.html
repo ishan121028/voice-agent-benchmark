@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Research Voice Agent</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="auth card">
+  <h2 id="title">Sign in</h2>
+  <p class="muted">Talk to a research assistant that remembers you.</p>
+  <form id="form">
+    <input id="name" placeholder="Your name" autocomplete="name" hidden>
+    <input id="email" type="email" placeholder="Email" autocomplete="email" required>
+    <input id="password" type="password" placeholder="Password (8+ characters)" autocomplete="current-password" required>
+    <input id="invite" placeholder="Invite code" autocomplete="off" hidden>
+    <div class="error" id="error"></div>
+    <button id="submit" type="submit" style="width:100%">Sign in</button>
+  </form>
+  <p class="muted" style="text-align:center;margin-top:14px"><a href="#" id="switch">New here? Create an account</a></p>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+let signup = false, inviteRequired = true;
+
+function render() {
+  $('title').textContent = signup ? 'Create your account' : 'Sign in';
+  $('submit').textContent = signup ? 'Create account' : 'Sign in';
+  $('switch').textContent = signup ? 'Already have an account? Sign in' : 'New here? Create an account';
+  $('name').hidden = !signup; $('name').required = signup;
+  $('invite').hidden = !(signup && inviteRequired);
+  $('password').autocomplete = signup ? 'new-password' : 'current-password';
+  $('error').textContent = '';
+}
+
+fetch('/api/signup').then((r) => r.json()).then((d) => {
+  inviteRequired = d.invite_required;
+  if (d.first_account) { signup = true; render(); }
+});
+
+$('switch').onclick = (e) => { e.preventDefault(); signup = !signup; render(); };
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('submit').disabled = true; $('error').textContent = '';
+  const payload = { email: $('email').value, password: $('password').value, name: $('name').value, invite: $('invite').value };
+  try {
+    const r = await fetch(signup ? '/api/signup' : '/api/login',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (r.ok) { location.href = '/'; return; }
+    $('error').textContent = (await r.json()).error || 'Something went wrong.';
+  } catch { $('error').textContent = 'Could not reach the server.'; }
+  $('submit').disabled = false;
+};
+render();
+</script>
+</body>
+</html>
