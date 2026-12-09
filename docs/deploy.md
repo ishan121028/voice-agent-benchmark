@@ -4,6 +4,32 @@ The app is one Python process (Starlette + uvicorn) with a SQLite file for accou
 It needs an `OPENAI_API_KEY`. Browsers only allow the microphone on `https://` pages (or `localhost`), so put it
 behind HTTPS.
 
+## Free, one command: Hugging Face Spaces
+
+The free CPU Space (2 vCPU, 16 GB RAM, HTTPS, WebSockets) runs the full Cascade stack, including the local Smart
+Turn and emotion2vec models. Hosting is free; calls still use your OpenAI credits (see the limits below).
+
+1. Create a **write** token at https://huggingface.co/settings/tokens and add `HF_TOKEN=hf_...` to `.env`
+   (next to `OPENAI_API_KEY`).
+2. Run:
+
+```bash
+uv run --with huggingface_hub python deploy/hf_space.py
+```
+
+It creates the public Space `<you>/stock-voice-agent` and a private dataset `<you>/stock-voice-agent-data`. It
+also sets the secrets, uploads the code, waits for the build (about 10–15 minutes the first time) and prints the
+address and invite code. Re-run it to redeploy.
+
+- Open the `https://<you>-stock-voice-agent.hf.space` address directly. Embedded on the huggingface.co page, the
+  microphone and the sign-in cookie may be blocked.
+- The free Space disk is wiped on every restart. So the app restores `app.db` (accounts, memories, paper accounts)
+  from the private dataset at start-up, and uploads it every 2 minutes when it has changed (`BACKUP_REPO`,
+  `HF_TOKEN`).
+- Everyone needs the invite code, including the first account (`INVITE_FIRST_ACCOUNT=1`). The deploy script
+  keeps the code in `.env` as `INVITE_CODE`.
+- A free Space sleeps after 48 hours without visitors. The next visit wakes it in about a minute.
+
 ## Docker
 
 ```bash
@@ -39,6 +65,8 @@ All settings are environment variables; see `.env.example` (section "Founder web
 | Variable | Default | Meaning |
 |---|---|---|
 | `INVITE_CODE` | empty | Needed to sign up after the first account. Empty means no one else can sign up. |
+| `INVITE_FIRST_ACCOUNT` | empty | Set to `1` to need `INVITE_CODE` for the first account too (public URLs). |
+| `BACKUP_REPO` + `HF_TOKEN` | empty | Private Hugging Face dataset that holds a copy of `app.db` (for hosts without a disk). |
 | `MAX_CALL_MINUTES` | 5 | Longest single call. |
 | `CASCADE_MINUTES_PER_DAY` / `LIVE_MINUTES_PER_DAY` | 60 / 20 | Per person per day (UTC). Live costs about $0.05 a minute. |
 | `COOKIE_SECURE` | empty | Set to `1` behind HTTPS. |

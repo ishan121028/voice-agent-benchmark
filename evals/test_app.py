@@ -209,6 +209,43 @@ def test_first_account_needs_no_invite_and_later_ones_do(app):
     assert _signup(other, "kim@example.com", invite="let-me-in").status_code == 200
 
 
+def test_public_deploy_needs_the_invite_even_for_the_first_account(tmp_path):
+    settings = Settings(db_path=str(tmp_path / "app.db"), invite_code="let-me-in", invite_first=True)
+    client = TestClient(create_app(lambda *a: QuietAgent(), settings), base_url="http://testserver")
+    assert client.get("/api/signup").json() == {"first_account": True, "invite_required": True}
+    assert _signup(client).status_code == 403
+    assert _signup(client, invite="let-me-in").status_code == 200
+
+
+def test_backup_restores_once_and_uploads_only_changes(tmp_path):
+    from backend.app.backup import Backup
+
+    class FakeHub:
+        def __init__(self):
+            self.saved, self.uploads = None, 0
+
+        def file_exists(self, repo, name, repo_type):
+            return self.saved is not None
+
+        def hf_hub_download(self, repo, name, repo_type):
+            path = tmp_path / "download.db"
+            path.write_bytes(self.saved)
+            return str(path)
+
+        def upload_file(self, path_or_fileobj, **_):
+            self.saved, self.uploads = open(path_or_fileobj, "rb").read(), self.uploads + 1
+
+    hub, db = FakeHub(), tmp_path / "a" / "app.db"
+    first = Backup(db, "me/data", api=hub)
+    assert first.restore() is False  # nothing saved yet: start fresh
+    MemoryStore(connect(db)).add(1, "Owns 40 NVIDIA shares")
+    assert first.save() is True and first.save() is False  # unchanged data isn't re-uploaded
+    db.unlink()
+    again = Backup(db, "me/data", api=hub)  # a restarted host with a wiped disk
+    assert again.restore() is True and "NVIDIA" in str(MemoryStore(connect(db)).recall(1))
+    assert again.restore() is False  # never overwrite a database that's already there
+
+
 def test_sign_in_sign_out_and_pages(app):
     assert app.get("/", follow_redirects=False).headers["location"] == "/login"
     _signup(app)

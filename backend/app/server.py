@@ -4,7 +4,8 @@
     uv run python -m backend.app --host 0.0.0.0       # behind an HTTPS proxy (browsers need HTTPS for the mic)
 
 Settings come from the environment (see .env.example): OPENAI_API_KEY, APP_DB, INVITE_CODE, call limits and the
-voice stack. The first account can be created without an invite code; after that, sign-up needs INVITE_CODE.
+voice stack. The first account can be created without an invite code (unless INVITE_FIRST_ACCOUNT=1); after that,
+sign-up needs INVITE_CODE. BACKUP_REPO + HF_TOKEN keep the database in a private Hugging Face dataset (see backup.py).
 """
 
 from __future__ import annotations
@@ -61,6 +62,8 @@ class Settings:
     minutes_per_day: dict[str, float] = field(default_factory=lambda: {
         "cascade": _env_float("CASCADE_MINUTES_PER_DAY", 60), "live": _env_float("LIVE_MINUTES_PER_DAY", 20)})
     secure_cookies: bool = field(default_factory=lambda: os.getenv("COOKIE_SECURE", "") == "1")
+    # On a public URL, also require the invite for the first account so a stranger can't claim it.
+    invite_first: bool = field(default_factory=lambda: os.getenv("INVITE_FIRST_ACCOUNT", "") == "1")
 
 
 class LoginLimiter:
@@ -132,12 +135,15 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
         return JSONResponse({"ok": True})
 
     # ------------------------------------------------------------ accounts
+    def invite_required() -> bool:
+        return store.user_count() > 0 or (settings.invite_first and bool(settings.invite_code))
+
     async def signup_info(_: Request) -> Response:
-        return JSONResponse({"first_account": store.user_count() == 0, "invite_required": store.user_count() > 0})
+        return JSONResponse({"first_account": store.user_count() == 0, "invite_required": invite_required()})
 
     async def signup(request: Request) -> Response:
         data = await body(request)
-        if store.user_count() > 0 and (not settings.invite_code or data.get("invite") != settings.invite_code):
+        if invite_required() and (not settings.invite_code or data.get("invite") != settings.invite_code):
             return JSONResponse({"error": "You need a valid invite code to create an account."}, status_code=403)
         try:
             user = store.create_user(str(data.get("email", "")), str(data.get("name", "")),
@@ -213,7 +219,8 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
     # ------------------------------------------------------------ voice calls
     async def call(ws: WebSocket) -> None:
         origin = ws.headers.get("origin")
-        if origin and urlparse(origin).netloc != ws.headers.get("host"):
+        hosts = {ws.headers.get("host"), *ws.headers.get("x-forwarded-host", "").split(",")} - {None, ""}
+        if origin and urlparse(origin).netloc not in {h.strip() for h in hosts}:
             await ws.close(code=1008, reason="cross-site request")
             return
         user = current_user(ws)
@@ -364,6 +371,12 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     load_env()
+    if os.getenv("BACKUP_REPO"):
+        from .backup import Backup
+
+        backup = Backup(Settings().db_path, os.environ["BACKUP_REPO"], os.getenv("HF_TOKEN"))
+        backup.restore()
+        backup.start()
     factory = real_agent_factory()
     app = create_app(factory, market=factory.market, today=factory.today)  # type: ignore[attr-defined]
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*", ws_max_size=2**20)
