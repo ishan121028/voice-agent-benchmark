@@ -472,3 +472,14 @@ async def test_cancelling_a_filled_order_says_it_already_went_through(broker):
     account.begin_turn("Cancel that order")
     result = await account.cancel(OrderRefArgs())
     assert "already went through" in result.message and "sell the 2 shares" in result.message
+
+
+async def test_saying_yes_again_after_a_fill_says_it_is_done(broker):
+    # Live failure: "Yeah, sure, go ahead. ... Place it." The second yes cut off the fill and was answered
+    # "There is no order waiting for confirmation", so the caller never heard that the order went through.
+    account, service = broker
+    await service.handle_utterance("s", "Buy 2 shares of AMD")
+    await service.handle_utterance("s", "Yes.")
+    account.begin_turn("Place it.")
+    result = await account.confirm(OrderRefArgs())
+    assert result.message.startswith("That's already done: you bought the 2 shares at $")

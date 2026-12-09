@@ -325,3 +325,32 @@ def test_commentary_is_split_under_the_append_limit():
     assert commentary_chunks("Short answer.") == ["Short answer."]
     long_word_run = "word " * 200
     assert all(len(c) <= 100 for c in commentary_chunks(long_word_run, max_chars=100))
+
+
+async def _echo_server(ws, srv):
+    srv.received.append(await srv.recv(ws))
+    await ws.send(json.dumps({"type": "session.updated"}))
+    replies = iter(["Nvidia, AMD, Palantir.", "Buy Nvidia shares."])
+    async for raw in ws:
+        if json.loads(raw)["type"] == "input_audio_buffer.commit":
+            item = f"item_{len(srv.received)}"
+            srv.received.append(item)
+            await ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": item}))
+            await ws.send(json.dumps({"type": "conversation.item.input_audio_transcription.completed",
+                                      "item_id": item, "transcript": next(replies)}))
+
+
+async def test_openai_stt_sends_its_prompt_and_drops_transcripts_that_recite_it():
+    # On noise, a prompted transcriber recites the prompt's company names instead of returning nothing.
+    async with MockServer(_echo_server) as srv:
+        stt = OpenAIRealtimeSTT(api_key="k", url=srv.url, prompt="Names: Nvidia, AMD, Palantir, Tesla.")
+        await stt.start()
+        try:
+            texts = []
+            for _ in range(2):
+                await _feed(stt, 400)
+                texts.append(await stt.commit())
+        finally:
+            await stt.close()
+    assert srv.received[0]["session"]["audio"]["input"]["transcription"]["prompt"].startswith("Names:")
+    assert texts == ["", "Buy Nvidia shares."]

@@ -24,6 +24,11 @@ from backend.voice.turn_detector import SmartTurnDetector
 
 from .cost import Providers
 
+# Company names for speech recognition: without them "Buy Nvidia" comes back as "Why in media". Names only:
+# with action words in the prompt, the transcriber hears "place it" in hiss.
+STT_PROMPT = "The caller talks about stocks. Names: Nvidia, AMD, Palantir, Alphabet, Tesla, Intel, Netflix."
+
+
 ARMS = ("baseline", "enhanced", "gpt_live", "gpt_live_tools")
 
 
@@ -79,7 +84,7 @@ def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptO
                                memory=memory, paralinguistic=paralinguistic, account=account)
 
     if arm in ("baseline", "enhanced"):
-        stt = (OpenAIRealtimeSTT() if providers.stt == "openai"
+        stt = (OpenAIRealtimeSTT(prompt=STT_PROMPT) if providers.stt == "openai"
                else FakeSTT(oracle, clock, latency_ms=timings.stt_latency_ms))
         tts = (CartesiaTTS() if providers.tts == "cartesia" else OpenAITTS() if providers.tts == "openai"
                else FakeTTS(clock, first_chunk_ms=timings.tts_first_chunk_ms, ms_per_char=timings.tts_ms_per_char))

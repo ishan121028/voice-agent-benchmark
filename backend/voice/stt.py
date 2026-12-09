@@ -12,6 +12,7 @@ import collections
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -86,6 +87,16 @@ class FakeSTT:
         pass
 
 
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def echoes_prompt(text: str, prompt: str | None) -> bool:
+    """On noise, a prompted transcriber recites its prompt ("Nvidia, AMD, Palantir..."): a run of 2+ prompt words."""
+    words = _words(text)
+    return bool(prompt) and len(words) >= 2 and " ".join(words) in " ".join(_words(prompt or ""))
+
+
 class OpenAIRealtimeSTT:
     """OpenAI Realtime transcription session (`intent=transcription`) with manual commits."""
 
@@ -96,11 +107,13 @@ class OpenAIRealtimeSTT:
         api_key: str | None = None,
         url: str = "wss://api.openai.com/v1/realtime?intent=transcription",
         language: str = "en",
+        prompt: str | None = None,
         commit_timeout_s: float = 8.0,
     ) -> None:
         self.model = model or os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe")
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.url, self.language, self.commit_timeout_s = url, language, commit_timeout_s
+        self.prompt = prompt
         self.audio_seconds = 0.0
         self.errors: list[dict[str, Any]] = []
         self._ws: Any = None
@@ -122,7 +135,8 @@ class OpenAIRealtimeSTT:
             "type": "transcription",
             "audio": {"input": {
                 "format": {"type": "audio/pcm", "rate": 24000},
-                "transcription": {"model": self.model, "language": self.language},
+                "transcription": {"model": self.model, "language": self.language,
+                                  **({"prompt": self.prompt} if self.prompt else {})},
                 "turn_detection": None,
                 "noise_reduction": {"type": "near_field"},
             }},
@@ -155,10 +169,11 @@ class OpenAIRealtimeSTT:
         fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._queue.put_nowait(("commit", fut))
         try:
-            return (await asyncio.wait_for(asyncio.shield(fut), timeout=self.commit_timeout_s)).strip()
+            text = (await asyncio.wait_for(asyncio.shield(fut), timeout=self.commit_timeout_s)).strip()
         except asyncio.TimeoutError:
             log.warning("STT commit timed out")
             return ""
+        return "" if echoes_prompt(text, self.prompt) else text
 
     def clear(self) -> None:
         self._uncommitted_bytes = 0

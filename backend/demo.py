@@ -28,12 +28,13 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from .voice.audio import FRAME_BYTES, FRAME_MS, SILENCE_FRAME
+from .voice.audio import FRAME_BYTES, FRAME_MS, SILENCE_FRAME, rms_db
 from .voice.clock import Clock
 
 log = logging.getLogger("demo")
 PAGE = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
-MAX_BACKLOG_FRAMES = 15  # drop mic audio older than ~300 ms rather than drift behind the user
+MAX_BACKLOG_FRAMES = 15  # beyond ~300 ms behind the caller, catch up by skipping pauses
+MAX_MIC_FRAMES = 150  # 3 s: a stalled server or a network burst must not cost the caller's first words
 TEXT_EVERY_TICKS = 10
 
 AgentFactory = Callable[[str, Clock], Any]
@@ -44,7 +45,10 @@ class DemoSession:
 
     def __init__(self, agent: Any, clock: Clock, send: Callable[[Any], Any], *, max_ms: float) -> None:
         self.agent, self.clock, self.send, self.max_ms = agent, clock, send, max_ms
-        self.mic: deque[bytes] = deque(maxlen=MAX_BACKLOG_FRAMES)
+        self.mic: deque[bytes] = deque(maxlen=MAX_MIC_FRAMES)
+        self._levels: deque[float] = deque(maxlen=MAX_MIC_FRAMES)
+        self.skipped = 0
+        self._floor = -70.0  # the mic's noise floor: drops at once, creeps up 2.5 dB/s
         self._partial = b""
         self._last_text: list[Any] = []
         self.closed = False
@@ -54,12 +58,16 @@ class DemoSession:
         n = len(buf) - len(buf) % FRAME_BYTES
         for i in range(0, n, FRAME_BYTES):
             self.mic.append(buf[i:i + FRAME_BYTES])
+            level = rms_db(self.mic[-1])
+            self._levels.append(level)
+            self._floor = max(-70.0, min(level, self._floor + 0.05))
         self._partial = buf[n:]
 
     async def run(self) -> str:
         await self.agent.start()
         # Anything said while the agent was connecting would be stale (or already evicted); start clean.
         self.mic.clear()
+        self._levels.clear()
         self._partial = b""
         await self.send(json.dumps({"type": "ready"}))
         self.clock.reset()
@@ -70,14 +78,27 @@ class DemoSession:
                 if t >= self.max_ms:
                     return "time limit reached"
                 await self.clock.sleep_until_ms(t)
-                self.agent.push_input(self.mic.popleft() if self.mic else SILENCE_FRAME, t)
+                self.agent.push_input(self._next_frame(), t)
                 await self.send(self.agent.read_output(t))
                 if tick % TEXT_EVERY_TICKS == 0:
                     await self._send_text(t)
                 tick += 1
             return "closed"
         finally:
+            if self.skipped:
+                log.info("mic fell behind: skipped %d ms of pauses to catch up", self.skipped * FRAME_MS)
             await self.agent.stop()
+
+    def _next_frame(self) -> bytes:
+        if len(self.mic) > MAX_BACKLOG_FRAMES:  # behind the caller: catch up in a pause, never by dropping words
+            i = next((k for k, level in enumerate(self._levels) if level < self._floor + 10), None)
+            if i is not None:
+                del self.mic[i], self._levels[i]
+                self.skipped += 1
+        if not self.mic:
+            return SILENCE_FRAME
+        self._levels.popleft()
+        return self.mic.popleft()
 
     async def _send_text(self, t: float) -> None:
         log_ = [{"t_ms": round(e.t_ms), "text": e.text, "kind": e.kind} for e in self.agent.text_log if e.text]

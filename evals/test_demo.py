@@ -151,3 +151,16 @@ def test_openai_tts_is_billed_to_openai():
     cost = run_cost({"tts_chars": 2000}, Providers(tts="openai"), p)
     assert cost["openai_usd"] == pytest.approx(2 * p.openai_tts_usd_per_1k_chars) and cost["tts_chars"] == 2000
     assert estimate(["enhanced"], 1, 1, Providers(tts="openai"), p) > estimate(["enhanced"], 1, 1, Providers(), p)
+
+
+def test_a_backlog_of_mic_audio_is_caught_up_by_skipping_pauses_not_words():
+    # Live failure: after a stall (or a network burst) the oldest 300 ms of audio, "Buy", was evicted and
+    # "Buy Nvidia shares" was heard as "Nvidia shares".
+    from backend.voice.audio import speech_like
+
+    s = DemoSession(EchoAgent(), clock=None, send=None, max_ms=1000)
+    words = speech_like(400) + bytes(FRAME_BYTES * 10) + speech_like(400, seed=1)  # 1 s arrives at once
+    s.feed(words)
+    out = b"".join(s._next_frame() for _ in range(40))
+    speech = [words[i:i + FRAME_BYTES] for i in range(0, len(words), FRAME_BYTES) if any(words[i:i + FRAME_BYTES])]
+    assert all(f in out for f in speech) and s.skipped == 10 and not s.mic

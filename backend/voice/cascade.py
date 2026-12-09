@@ -93,7 +93,7 @@ class CascadeConfig:
     # PRISM (arXiv:2606.12902, backend/core/prism.py): a structured perceiver state described to the LLM in one
     # sentence, a check of the predicted reply emotion and intensity against it, and a two-stage vocalizer.
     prism: bool = False
-    preroll_ms: int = 200
+    preroll_ms: int = 600  # audio kept from before the onset: a short, soft first word ("buy") precedes it
 
 
 BASELINE = CascadeConfig(name="baseline")
@@ -266,6 +266,7 @@ class CascadeAgent:
         self._feeling: tuple[int, str | None] = (-1, None)  # (seq, predicted reply style) of the current reply
         self._delivery: tuple[int, prism.Delivery | None] = (-1, None)  # (seq, PRISM vocalizer plan)
         self._onset_ms = 0.0
+        self._committed_ms = float("-inf")
         self._turn_shape: tuple[float | None, float | None] = (None, None)  # (utterance span, energy spread)
         self._last_queued_ms = 0.0  # when agent audio was last queued
         self._fillers_left = list(config.fillers)
@@ -418,7 +419,8 @@ class CascadeAgent:
     def _open_stt(self) -> None:
         self._stt_open = True
         for f, t in self._preroll:
-            self.stt.send(f, t)
+            if t > self._committed_ms:  # never resend audio an earlier commit already transcribed
+                self.stt.send(f, t)
 
     # ------------------------------------------------------------------ user turn
     def _on_onset(self, t_ms: float) -> None:
@@ -451,7 +453,7 @@ class CascadeAgent:
             self._interrupt(t_ms, reason="speech")
 
     def _commit(self) -> asyncio.Task[str]:
-        self._stt_open = False
+        self._stt_open, self._committed_ms = False, self._now
         task = self._spawn(self.stt.commit(), "stt.commit")
         self._commits.append(task)
         return task

@@ -441,3 +441,45 @@ async def test_words_the_callers_voice_could_not_hold_are_background_speech(snap
     await agent._finish_turn([asyncio.ensure_future(heard("Buy two shares of AMD."))], False, voiced_ms=1460)
     kinds = [e.data["utterance"] for e in agent.events if e.kind == "transcript"]
     assert kinds == ["empty", "substantive"]
+
+
+class _RecordingSTT:
+    def __init__(self):
+        self.sent: list[float] = []
+
+    def send(self, frame, t_ms):
+        self.sent.append(t_ms)
+
+    async def commit(self):
+        return ""
+
+    def clear(self):
+        pass
+
+
+async def test_a_short_first_word_before_the_onset_reaches_stt_once(snapshot):
+    # Live failure: "Buy ... Nvidia shares" was heard as "Nvidia." because the short "buy" ended before the
+    # voice onset and fell outside the pre-roll.
+    from backend.voice.audio import SAMPLE_RATE, speech_like
+
+    agent = build_agent("enhanced", providers=FAKE, clock=VirtualClock(), oracle=ScriptOracle(), snapshot=snapshot)
+    agent.stt = stt = _RecordingSTT()
+    frame = 20
+    silence = bytes(SAMPLE_RATE * 2 * frame // 1000)
+
+    def push(audio, start):
+        for i, t in enumerate(range(start, start + len(audio) * 1000 // (SAMPLE_RATE * 2), frame)):
+            agent.push_input(audio[i * len(silence):(i + 1) * len(silence)], t)
+
+    push(silence * 25, 0)
+    push(speech_like(80), 500)  # "buy": too short for an onset
+    push(silence * 12, 580)
+    push(speech_like(600, seed=1), 820)  # "Nvidia shares"
+    assert agent._tracker.in_speech and any(500 <= t < 580 for t in stt.sent)
+
+    agent._commit()
+    sent = len(stt.sent)
+    push(silence * 5, 1420)
+    agent._stt_open = False
+    push(speech_like(200, seed=2), 1520)  # speech resumes after a probe commit
+    assert min(stt.sent[sent:]) > 1400  # the committed words are not sent again

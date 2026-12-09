@@ -350,6 +350,11 @@ class PaperAccount:
     async def confirm(self, args: OrderRefArgs) -> OrderResult:
         row = self._latest("pending", args.order_id)
         if row is None:
+            last = self._latest(order_id=args.order_id)
+            if last is not None and last[6] == "filled" and last[8] >= self.turn - 3:  # a second "yes" to a fill
+                did = "bought" if last[2] == "buy" else "sold"
+                return OrderResult(status="no_order", evidence=[], message=(
+                    f"That's already done: you {did} the {last[3]:g} shares at ${last[7]:,.2f} each."))
             return OrderResult(status="no_order", evidence=[], message="There is no order waiting for confirmation.")
         order = self._order(row)
         if row[8] >= self.turn:
