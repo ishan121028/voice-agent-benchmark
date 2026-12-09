@@ -611,6 +611,7 @@ class CascadeAgent:
         texts = await asyncio.gather(*commits, return_exceptions=True)
         text = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
         kind = classify_utterance(text)
+        log.info("heard %r (%s, %.0f ms of voice)", text, kind, voiced_ms)
         self._event("transcript", text=text, utterance=kind)
         same = ahead is not None and same_utterance(ahead.text, text)
         if ahead is not None and (not same or kind == "empty" or (barge and kind != "substantive")):

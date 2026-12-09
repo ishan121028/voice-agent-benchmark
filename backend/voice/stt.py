@@ -86,11 +86,6 @@ class FakeSTT:
         pass
 
 
-VOCABULARY = ("Stock research and paper trading. NVIDIA, AMD, Advanced Micro Devices, Apple, Microsoft, Intel, "
-              "Alphabet Class A, Class C, TSMC, NVDA, GOOGL, GOOG, MSFT. Buy, sell, shares, limit price, watchlist, "
-              "price alert, portfolio, mm-hmm.")
-
-
 class OpenAIRealtimeSTT:
     """OpenAI Realtime transcription session (`intent=transcription`) with manual commits."""
 
@@ -102,12 +97,10 @@ class OpenAIRealtimeSTT:
         url: str = "wss://api.openai.com/v1/realtime?intent=transcription",
         language: str = "en",
         commit_timeout_s: float = 8.0,
-        vocabulary: str | None = None,
     ) -> None:
         self.model = model or os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.url, self.language, self.commit_timeout_s = url, language, commit_timeout_s
-        self.vocabulary = vocabulary if vocabulary is not None else os.getenv("OPENAI_STT_PROMPT", VOCABULARY)
         self.audio_seconds = 0.0
         self.errors: list[dict[str, Any]] = []
         self._ws: Any = None
@@ -129,8 +122,7 @@ class OpenAIRealtimeSTT:
             "type": "transcription",
             "audio": {"input": {
                 "format": {"type": "audio/pcm", "rate": 24000},
-                "transcription": {"model": self.model, "language": self.language,
-                                  **({"prompt": self.vocabulary} if self.vocabulary else {})},
+                "transcription": {"model": self.model, "language": self.language},
                 "turn_detection": None,
                 "noise_reduction": {"type": "near_field"},
             }},

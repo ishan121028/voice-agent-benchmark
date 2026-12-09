@@ -166,7 +166,7 @@ What the runs showed, and what was fixed:
 - **Real cascade bugs, fixed and re-verified live.**
   - An order turn whose draft failed the citation check fell back to a research answer. It now falls back to the order readback, through `account_fallback` in `workflow.py`.
   - After "no" to an order, the cascade said "cancelled" without calling `cancel_order`.
-  - Speech recognition heard "Class A" as "Vlasé". The transcription session now gets a short vocabulary prompt (`OPENAI_STT_PROMPT`).
+  - Speech recognition heard "Class A" as "Vlasé". A vocabulary prompt fixed that but was later removed: on background noise the transcriber wrote out its stock words, and the agent answered questions nobody asked.
   - The fast opener said "Selling fifty shares of Microsoft." before the broker had checked. The opener verifier now rejects spelled-out numbers and claimed trades.
 - **Emotion.**
   - GPT-Live opens with "I hear you." or "Yeah, pretty wild." The cascade opened with a bare "Okay.".
