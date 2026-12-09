@@ -329,15 +329,12 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             text = compose_comparison(metric, names, picked, ratio)
             known = {e.id: e for e in turn_ev}
         else:
-            ticker_ev = [Evidence.model_validate(v) for v in state["evidence"].values()
-                         if company and v["ticker"] == company["ticker"]]
-            ticker_ev = [e for e in ticker_ev if e.id in this_turn] or ticker_ev  # answer what was just asked
-            if company and ticker_ev:
+            # Only what was fetched for this question; never re-read an earlier company's figures.
+            ticker_ev = [e for e in turn_ev if company and e.ticker == company["ticker"]]
+            if ticker_ev:
                 text = compose_from_evidence(company["name"], ticker_ev, state["stale_ids"])
-            elif company:
-                text = f"I couldn't verify {company['name']}'s figures just now. Would you like me to try again?"
             else:
-                text = "Sorry, I couldn't work that out. Which company would you like me to look at?"
+                text = "Sorry, I didn't catch that. Could you say it again?"
             known = {e.id: e for e in ticker_ev}
         report = check_answer(text, known)
         emit(state, "fallback_used", grounded=report.ok)

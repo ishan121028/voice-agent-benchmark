@@ -166,6 +166,15 @@ async def test_persistently_ungrounded_draft_falls_back_to_grounded_summary(make
     assert svc.tracer.of_type("fallback_used")[0]["grounded"] is True
 
 
+async def test_fallback_never_rereads_an_earlier_company(make_service):
+    llm = ScriptedLLM([*_resolve_and_fetch(), say(f"Revenue was $215.9 billion [{NVDA_REV}]."),
+                       say("It was $9 trillion."), say("Really, $9 trillion.")])
+    svc = make_service(llm)
+    await svc.handle_utterance("s", "Nvidia")
+    resp = await svc.handle_utterance("s", "uh hm")  # a noise turn with no new lookup
+    assert resp["source"] == "fallback" and resp["spoken_text"] == "Sorry, I didn't catch that. Could you say it again?"
+
+
 async def test_missing_data_is_reported_not_invented(make_service):
     resp = await make_service().handle_utterance("s", "What about TSMC?")
     assert "couldn't find" in resp["spoken_text"]

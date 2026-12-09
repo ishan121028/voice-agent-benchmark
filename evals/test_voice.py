@@ -2,11 +2,12 @@
 
 import asyncio
 
+import numpy as np
 import pytest
 
 from backend.voice.audio import (
-    FRAME_BYTES, SILENCE_FRAME, apply_gain, duration_ms, interleave, ms_to_bytes, read_wav, rms_db, speech_like,
-    split_frames, write_wav,
+    FRAME_BYTES, SILENCE_FRAME, apply_gain, duration_ms, interleave, ms_to_bytes, normalize, read_wav, rms_db,
+    speech_like, split_frames, to_bytes, write_wav,
 )
 from backend.voice.clock import VirtualClock
 from backend.voice.endpoint import SemanticEndpoint, SilenceEndpoint, looks_complete
@@ -46,6 +47,16 @@ def test_echo_guard_raises_threshold_only_while_playing():
     assert vad.is_speech(echo, playback_db=-120)  # same level counts as speech when the agent is silent
     user = speech_like(20, seed=4, level_db=-18)
     assert vad.is_speech(user, playback_db=-20)
+
+
+def test_noise_floor_ignores_steady_room_noise_but_not_speech():
+    vad = EnergyVAD(-40, noise_margin_db=10)
+    hum = normalize(to_bytes(np.random.default_rng(5).normal(0, 1000, 48000)), -32)  # a fan boosted by auto-gain
+    assert all(EnergyVAD(-40).is_speech(f) for f in split_frames(hum))  # a fixed gate hears it as speech
+    heard = [vad.is_speech(f) for f in split_frames(hum)]
+    assert not any(heard[25:])  # after the half-second calibration
+    speech = [vad.is_speech(f) for f in split_frames(speech_like(1000, seed=6, level_db=-15))]
+    assert sum(speech) > 0.8 * len(speech)
 
 
 def test_speech_tracker_debounces_onset():

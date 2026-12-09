@@ -2,7 +2,9 @@
 
 EnergyVAD is deliberately simple and deterministic. With `echo_guard_db` set, the speech threshold
 rises while the agent is talking (a residual-echo suppressor), so the agent's own voice leaking back
-into the mic does not look like a barge-in.
+into the mic does not look like a barge-in. With `noise_margin_db` set, it also tracks the room's
+background level (falls quickly, rises slowly) and only counts frames that clear it by that margin, so
+a fan, typing, or a browser's auto-gain lifting the noise in quiet moments doesn't start a turn.
 """
 
 from __future__ import annotations
@@ -16,14 +18,39 @@ from .audio import FRAME_MS, rms_db
 class EnergyVAD:
     threshold_db: float = -40.0
     echo_guard_db: float | None = None
+    noise_margin_db: float | None = None
+    floor_rise_db: float = 0.05  # per frame (2.5 dB/s); the quiet gaps between words pull it back down
+    floor_fall: float = 0.2  # fraction of the gap closed per frame when the room gets quieter
+    warmup_frames: int = 25  # the first half second sets the floor to the quietest frame heard
+
+    def __post_init__(self) -> None:
+        self._base_floor = self.threshold_db - (self.noise_margin_db or 0.0)
+        self.floor_db = self._base_floor
+        self._frames = 0
 
     def threshold(self, playback_db: float | None = None) -> float:
+        level = self.threshold_db
+        if self.noise_margin_db is not None:
+            level = max(level, self.floor_db + self.noise_margin_db)
         if self.echo_guard_db is None or playback_db is None:
-            return self.threshold_db
-        return max(self.threshold_db, playback_db - self.echo_guard_db)
+            return level
+        return max(level, playback_db - self.echo_guard_db)
 
     def is_speech(self, frame: bytes, playback_db: float | None = None) -> bool:
-        return rms_db(frame) > self.threshold(playback_db)
+        db = rms_db(frame)
+        voiced = db > self.threshold(playback_db)
+        if self.noise_margin_db is not None:
+            self._frames += 1
+            if self._frames == 1:
+                self.floor_db = db
+            elif self._frames <= self.warmup_frames:
+                self.floor_db = min(self.floor_db, db)
+            elif db < self.floor_db:
+                self.floor_db += (db - self.floor_db) * self.floor_fall
+            else:
+                self.floor_db += self.floor_rise_db
+            self.floor_db = max(self.floor_db, self._base_floor)
+        return voiced
 
 
 @dataclass

@@ -50,6 +50,8 @@ class CascadeConfig:
     duck_db: float = -12.0
     echo_guard_db: float | None = None
     vad_threshold_db: float = -40.0
+    noise_margin_db: float | None = None  # speech must clear the tracked room noise by this much (see vad.py)
+    onset_ms: int = 60  # voiced time before a turn starts; longer ignores clicks and taps
     # full: synthesize everything, then play; stream: one streamed TTS request for the whole reply;
     # sentences: per-sentence requests with per-sentence prosody and bounded lookahead.
     tts_mode: Literal["full", "stream", "sentences"] = "stream"
@@ -98,6 +100,8 @@ ENHANCED = CascadeConfig(
     probe_silence_ms=200,  # Pipecat's suggested VAD stop time with Smart Turn; speculation absorbs early probes
     barge_in="gated",
     echo_guard_db=10.0,
+    noise_margin_db=10.0,
+    onset_ms=120,
     tts_mode="sentences",
     ack=True,
     filler_after_ms=3000,
@@ -227,12 +231,12 @@ class CascadeAgent:
         self.service = (service_factory(self._on_service_event, stream=True, **extra) if config.stream_answers
                         else service_factory(self._on_service_event, **extra))
         self.speaker = Speaker()
-        self.vad = EnergyVAD(config.vad_threshold_db, config.echo_guard_db)
+        self.vad = EnergyVAD(config.vad_threshold_db, config.echo_guard_db, config.noise_margin_db)
         self.endpoint = (SemanticEndpoint(config.probe_silence_ms, config.max_silence_ms)
                          if config.endpoint == "semantic" else SilenceEndpoint(config.silence_ms))
         self.events: list[AgentEvent] = []
         self.errors: list[str] = []
-        self._tracker = SpeechTracker()
+        self._tracker = SpeechTracker(onset_ms=config.onset_ms)
         self._preroll: collections.deque[tuple[bytes, float]] = collections.deque(
             maxlen=max(1, config.preroll_ms // 20))
         self._tasks: set[asyncio.Task] = set()
