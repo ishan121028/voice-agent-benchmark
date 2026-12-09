@@ -53,19 +53,20 @@ class FakeTimings:
     tts_ms_per_char: float = 62.0
 
 
-def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptOracle, snapshot: Snapshot,
-                timings: FakeTimings | None = None, trace_path: str | None = None,
+def build_agent(arm: str, *, providers: Providers, clock: Clock, oracle: ScriptOracle, snapshot: Snapshot | None = None,
+                evidence: Any = None, timings: FakeTimings | None = None, trace_path: str | None = None,
                 overrides: dict[str, Any] | None = None, market: Any = None, memory: Any = None,
                 phrase_cache: dict[str, bytes] | None = None, broker: tuple[Any, int] | None = None) -> Any:
     """`market` is a MarketProvider for share prices; None means the frozen price snapshot.
     `memory` is a UserMemory: what the agent remembers about the caller across calls (None: no memory).
     `phrase_cache` is shared between cascade calls so fixed phrases (fillers, openers) are synthesized once.
-    `broker` is (BrokerStore, user_id): the caller's paper-trading account (None: no trading tools)."""
+    `broker` is (BrokerStore, user_id): the caller's trading account (None: no trading tools).
+    `evidence` is the EvidenceProvider for SEC figures (e.g. live SECProvider); None means the frozen `snapshot`."""
     timings = timings or FakeTimings()
 
     def service_factory(on_event: Callable[[str, dict[str, Any]], None], stream: bool = False,
                         paralinguistic: bool = False) -> ResearchService:
-        provider = FixtureProvider(snapshot)
+        provider = evidence or FixtureProvider(snapshot)
         llm = (OpenAIChatLLM() if providers.llm == "openai"
                else DelayedLLM(RuleBasedLLM(), clock, timings.llm_delay_ms))
         account = None

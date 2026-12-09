@@ -56,6 +56,9 @@ class CascadeConfig:
     # sentences: per-sentence requests with per-sentence prosody and bounded lookahead.
     tts_mode: Literal["full", "stream", "sentences"] = "stream"
     lookahead_sentences: int = 2
+    # sentences mode: the first sentence is synthesized alone (fast first audio); everything that streams in while
+    # it is being synthesized goes out as one request, so the rest of the reply flows without per-sentence restarts.
+    merge_sentences: bool = True
     ack: bool = False
     # A "still working" line, only after this much silence while a reply is pending. Each phrase is used at
     # most once per session; production agents (e.g. Vapi's request-response-delayed) do the same.
@@ -104,7 +107,7 @@ ENHANCED = CascadeConfig(
     onset_ms=120,
     tts_mode="sentences",
     ack=True,
-    filler_after_ms=3000,
+    filler_after_ms=4500,
     stream_answers=True,
     voice_cues=True,
     prosody=True,
@@ -112,9 +115,8 @@ ENHANCED = CascadeConfig(
     truncate_history=True,
     skip_restated_preface=True,
     preemptive=True,
-    relay_prefix=True,
-    instant_openers=("Okay.", "Right.", "Sure.", "Alright."),
-    feeling_openers=(("worried", "I hear you."), ("frustrated", "I hear you."), ("excited", "Oh, wow.")),
+    # One lead-in per turn: the model's own preamble or the tool's ack. A canned opener stacked on top of it
+    # ("Okay." "Right." "Let's take a calm look.") sounded robotic in live calls.
     paralinguistic=True,
     prism=True,
 )
@@ -268,6 +270,11 @@ class CascadeAgent:
         self._last_queued_ms = 0.0  # when agent audio was last queued
         self._fillers_left = list(config.fillers)
         self._said: dict[int, list[Segment]] = {}  # streamed sentences per response sequence
+        self._queued: dict[int, list[tuple[str, int]]] = {}  # streamed sentences waiting for the synthesizer
+        self._synthesizing = -1  # response sequence whose sentence is being synthesized
+        self._answered = -1  # last response sequence that queued any reply content (not an ack or filler)
+        self._last_turn: tuple[int, str] = (-1, "")  # (response seq, text) of the latest user turn answered
+        self._cut_unanswered = -1  # response seq interrupted before it said anything
         self.turn_detector = turn_detector or TextTurnDetector()
         self.emotion_model = emotion_model if config.voice_cues else None
         self.prefix_model = prefix_model if config.relay_prefix else None
@@ -433,7 +440,13 @@ class CascadeAgent:
             return
         limit = (self.config.naive_min_speech_ms if self.config.barge_in == "naive"
                  else self.config.gated_max_backchannel_ms)
-        if self._tracker.speech_ms >= limit:
+        if self._tracker.speech_ms >= limit and not self.speaker.paused:
+            if self.config.barge_in == "gated":
+                # Stop talking now, but keep our place: the transcript decides between yielding the floor
+                # and carrying on (a "mhm" or a cough shouldn't cost the user the answer).
+                self.speaker.paused = True
+                self._event("barge_in_hold", t_ms=t_ms)
+                return
             self._barge = False
             self._interrupt(t_ms, reason="speech")
 
@@ -611,6 +624,11 @@ class CascadeAgent:
         texts = await asyncio.gather(*commits, return_exceptions=True)
         text = " ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
         kind = classify_utterance(text)
+        words = len(text.split())
+        if self.config.noise_margin_db is not None and words >= 4 and words * 1000 / max(voiced_ms, 1) > 12:
+            # More words than the caller's detected voice could hold (people say about 3 a second): a TV or
+            # someone across the room, picked up by speech recognition but not by the voice detector.
+            kind = "empty"
         log.info("heard %r (%s, %.0f ms of voice)", text, kind, voiced_ms)
         self._event("transcript", text=text, utterance=kind)
         same = ahead is not None and same_utterance(ahead.text, text)
@@ -619,12 +637,19 @@ class CascadeAgent:
             ahead = None
         if barge:
             if kind != "substantive":
-                self.speaker.duck_db = 0.0
+                self.speaker.duck_db, self.speaker.paused = 0.0, False
                 self._event("barge_in_ignored", text=text)
                 return
             self._interrupt(self._now, reason="substantive")
         if kind == "empty":
             return
+        prev_seq, prev_text = self._last_turn
+        pending = self._respond_task is not None and not self._respond_task.done()
+        continues = bool(prev_text) and self._answered != prev_seq and (pending or self._cut_unanswered == prev_seq)
+        if continues:
+            # The user paused mid-thought and carried on before we answered: one request, not two.
+            text = f"{prev_text} {text}"
+            self._event("turn_merged", text=text)
         word = None
         if self.prefix_model is not None and kind == "substantive":
             key = ahead.opener if ahead is not None and ahead.prefix is not None else self._next_opener(text)
@@ -664,11 +689,15 @@ class CascadeAgent:
         self._cues = cues
         if self._respond_task is not None and not self._respond_task.done():
             self._respond_task.cancel()
+        self._last_turn = (self._seq, text)
         self._respond_task = self._spawn(
-            self._respond(self._seq, text, cues.text if cues else None, spec=spec, prefix=prefix, opener=opener),
+            self._respond(self._seq, text, cues.text if cues else None, spec=None if continues else spec,
+                          prefix=prefix, opener=opener, continues=bool(continues)),
             "respond")
 
     def _interrupt(self, t_ms: float, *, reason: str) -> None:
+        if self._respond_task is not None and not self._respond_task.done() and self._answered != self._last_turn[0]:
+            self._cut_unanswered = self._last_turn[0]
         self._seq += 1  # anything still in flight is now stale
         if self._respond_task is not None and not self._respond_task.done():
             self._respond_task.cancel()
@@ -743,10 +772,15 @@ class CascadeAgent:
             return
         seq = self._seq
         self._spoke_seq, self._last_queued_ms = seq, self._now
-        self._ack_said = (seq, payload.get("text", ""))
-        seg = self.speaker.open("ack", payload.get("text", ""))
+        text = payload.get("text", "")
+        self._ack_said = (seq, text)
+        key = f"ack:{text}"
+        if key in self._cache:  # acks repeat ("Setting up that order."), so each is synthesized once
+            self.speaker.play("ack", text, self._cache[key])
+            return
+        seg = self.speaker.open("ack", text)
         style = Style(speed=1.05, emotion="content") if self.config.prosody else None
-        self._spawn(self._stream_into(seg, seq, self._finish_style(style)), "ack")
+        self._spawn(self._stream_into(seg, seq, self._finish_style(style), cache_key=key), "ack")
 
     def _say(self, payload: dict[str, Any]) -> None:
         """One grounded sentence of a streaming reply: queue it now, synthesize with bounded lookahead."""
@@ -764,10 +798,31 @@ class CascadeAgent:
         dseq, plan = self._delivery
         if plan is not None and dseq == seq:
             text = prism.shape_text(text, plan, headline=not segs)
-        seg = self.speaker.open("answer", text, turn=int(payload.get("revision") or 0))
-        segs.append(seg)
+        self._answered = seq
         self._event("say", text=text)
+        rev = int(payload.get("revision") or 0)
+        if self.config.merge_sentences:
+            self._queued.setdefault(seq, []).append((text, rev))
+            if self._synthesizing != seq:
+                self._spawn(self._synthesize_queued(seq), "say")
+            return
+        seg = self.speaker.open("answer", text, turn=rev)
+        segs.append(seg)
         self._spawn(self._synthesize_said(seg, seq, segs, len(segs) - 1), "say")
+
+    async def _synthesize_queued(self, seq: int) -> None:
+        """Synthesize streamed sentences one request at a time; whatever arrived meanwhile becomes the next request."""
+        self._synthesizing = seq
+        try:
+            while seq == self._seq and self._queued.get(seq):
+                batch, self._queued[seq] = self._queued[seq], []
+                seg = self.speaker.open("answer", " ".join(t for t, _ in batch), turn=batch[0][1])
+                self._said.setdefault(seq, []).append(seg)
+                await self._stream_into(seg, seq, self._style(seg.text, "answer"))
+        finally:
+            if self._synthesizing == seq:
+                self._synthesizing = -1
+            self._queued.pop(seq, None)
 
     async def _synthesize_said(self, seg: Segment, seq: int, segs: list[Segment], index: int) -> None:
         ahead = index - self.config.lookahead_sentences
@@ -813,7 +868,7 @@ class CascadeAgent:
 
     async def _respond(self, seq: int, text: str, voice_cues: str | None = None, *,
                        spec: Speculation | None = None, prefix: asyncio.Task | None = None,
-                       opener: bool = False) -> None:
+                       opener: bool = False, continues: bool = False) -> None:
         self._last_queued_ms = self._now
         if prefix is not None:
             seg = self.speaker.open("ack", "")  # reserve the slot so the prefix plays before the answer
@@ -837,7 +892,7 @@ class CascadeAgent:
                 resp = await self.service.adopt(spec)
             else:
                 resp = await self.service.handle_utterance(self.session_id, text, voice_cues=voice_cues,
-                                                           opener_spoken=opener)
+                                                           opener_spoken=opener, continues=continues)
         finally:
             if filler is not None:
                 filler.cancel()
@@ -851,7 +906,7 @@ class CascadeAgent:
                     streamed=bool(resp.get("already_spoken")), source=resp.get("source"))
         if resp.get("already_spoken") and self.config.stream_answers:
             return  # every sentence was voiced as it streamed
-        self._spoke_seq = seq
+        self._spoke_seq = self._answered = seq
         rev = int(resp.get("revision") or 0)
         if self.config.tts_mode == "stream":
             seg = self.speaker.open(kind, spoken, turn=rev)
@@ -874,6 +929,8 @@ class CascadeAgent:
                 and restates(sentences[0], self._ack_said[1])):
             self._event("preface_skipped", text=sentences[0])
             sentences = sentences[1:]
+        if self.config.merge_sentences and len(sentences) > 2:
+            sentences = [sentences[0], " ".join(sentences[1:])]  # quick first audio, then one flowing request
         segs: list[Segment] = []
         for i, sentence in enumerate(sentences):
             ahead = i - self.config.lookahead_sentences
@@ -885,17 +942,23 @@ class CascadeAgent:
             segs.append(seg)
             await self._stream_into(seg, seq, self._style(sentence, kind))
 
-    async def _stream_into(self, seg: Segment, seq: int, style: Style | None) -> None:
+    async def _stream_into(self, seg: Segment, seq: int, style: Style | None, cache_key: str | None = None) -> None:
+        pcm, complete = bytearray(), False
         try:
             async with contextlib.aclosing(self.tts.stream(seg.text, style)) as chunks:
                 async for chunk in chunks:
                     if seq != self._seq or seg.interrupted:
                         break
                     self.speaker.append(seg, chunk)
+                    pcm += chunk
+                else:
+                    complete = True
         except TTSError as exc:
             self.errors.append(f"tts: {exc}")
         finally:
             self.speaker.close(seg)
+        if cache_key and complete and pcm and len(self._cache) < 500:
+            self._cache[cache_key] = bytes(pcm)
 
 
 def make_config(name: str, **overrides: Any) -> CascadeConfig:

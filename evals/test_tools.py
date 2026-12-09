@@ -135,7 +135,7 @@ def test_grouped_citations_are_accepted(snapshot):
 # --- policy on the new tools -----------------------------------------------------------------
 
 async def test_market_tool_on_unresolved_ticker_is_rejected(make_service):
-    svc = make_service(ScriptedLLM([calls(tool_call("get_quote", ticker="NVDA")), say("Which company?")]))
+    svc = make_service(ScriptedLLM([calls(tool_call("get_quote", ticker="ZZZQ")), say("Which company?")]))
     await svc.handle_utterance("s", "price?")
     assert svc.tracer.of_type("tool_proposal")[0]["validation"] == "unresolved_ticker"
     assert svc.tracer.of_type("job_started") == []
@@ -229,3 +229,11 @@ def test_partial_dates_are_checked_against_cited_evidence():
     assert ok.ok, ok.errors
     bad = check_answer("Shares went from $331.90 to $346.85 between November 4 and December 3, 2026 [AAPL-close-D-2026-11-03, AAPL-close-D-2026-12-03].", evidence)
     assert any("November 4" in e for e in bad.errors)
+
+
+@pytest.mark.parametrize(("title", "ticker", "said"), [
+    ("ADVANCED MICRO DEVICES INC", "AMD", "AMD"), ("INTERNATIONAL BUSINESS MACHINES CORP", "IBM", "IBM"),
+    ("NVIDIA CORP", "NVDA", "Nvidia"), ("Palantir Technologies Inc.", "PLTR", "Palantir")])
+def test_companies_known_by_their_initials_are_spoken_that_way(title, ticker, said):
+    from backend.core.sec import spoken_name
+    assert spoken_name(title, ticker) == said

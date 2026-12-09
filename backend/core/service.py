@@ -75,7 +75,9 @@ class ResearchService:
             WorkflowDeps(llm=llm, tools=self.tools, jobs=self.jobs, tracer=self.tracer,
                          today=today, on_event=on_event or (lambda _t, _p: None), stream=stream,
                          paralinguistic=paralinguistic, memory_prompt=memory.prompt if memory else None,
-                         on_turn_start=account.begin_turn if account else None),
+                         on_turn_start=account.begin_turn if account else None,
+                         order_reply_tool=account.order_reply_tool if account else None,
+                         mentions=getattr(provider, "mentions", None)),
             checkpointer=checkpointer or InMemorySaver(),
         )
         self._turns: dict[str, asyncio.Task] = {}
@@ -91,9 +93,10 @@ class ResearchService:
         return {"configurable": {"thread_id": session_id}}
 
     async def handle_utterance(self, session_id: str, text: str, *, voice_cues: str | None = None,
-                               opener_spoken: bool = False) -> dict[str, Any] | None:
+                               opener_spoken: bool = False, continues: bool = False) -> dict[str, Any] | None:
         """Handle one finalized user utterance. Returns the response, or None if it was a backchannel
-        or the turn was superseded by a newer utterance before it finished."""
+        or the turn was superseded by a newer utterance before it finished. `continues`: `text` repeats the
+        previous utterance, which got no reply, plus what the user added; it replaces that one in the history."""
         kind = classify_utterance(text, awaiting_answer=self.awaiting_answer(session_id))
         revision = self.jobs.current_revision(session_id)
         self.tracer.emit("user_utterance", session_id=session_id, revision=revision, text=text, kind=kind)
@@ -107,7 +110,7 @@ class ResearchService:
             previous.cancel()
             await asyncio.gather(previous, return_exceptions=True)
 
-        task = asyncio.create_task(self._run_turn(session_id, revision, text, voice_cues, opener_spoken))
+        task = asyncio.create_task(self._run_turn(session_id, revision, text, voice_cues, opener_spoken, continues))
         self._turns[session_id] = task
         try:
             return await task
@@ -116,12 +119,12 @@ class ResearchService:
                 return None
             raise
 
-    async def _run_turn(self, session_id: str, revision: int, text: str,
-                        voice_cues: str | None = None, opener_spoken: bool = False) -> dict[str, Any] | None:
+    async def _run_turn(self, session_id: str, revision: int, text: str, voice_cues: str | None = None,
+                        opener_spoken: bool = False, continues: bool = False) -> dict[str, Any] | None:
         try:
             out = await self.graph.ainvoke(
                 {"session_id": session_id, "revision": revision, "user_text": text, "voice_cues": voice_cues,
-                 "opener_spoken": opener_spoken}, self._config(session_id)
+                 "opener_spoken": opener_spoken, "continues_previous": continues}, self._config(session_id)
             )
         except StaleJobError:
             self.tracer.emit("turn_superseded", session_id=session_id, revision=revision)

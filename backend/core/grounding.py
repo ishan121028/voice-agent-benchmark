@@ -75,6 +75,10 @@ def check_answer(text: str, evidence: dict[str, Evidence]) -> GroundingReport:
         cited = [evidence[i] for i in cited_ids if i in evidence]
         # Derived figures (growth, margins) may also be stated with their source values.
         sources = cited + [evidence[s] for e in cited for s in e.derived_from if s in evidence]
+        if not cited_ids:
+            # An uncited figure still has to match something retrieved this session: spoken replies often
+            # restate a figure without its ID, and that is fine as long as nothing is invented.
+            sources = list(evidence.values())
         body = CITATION.sub("", sentence)
 
         for m in _DATE.finditer(body):

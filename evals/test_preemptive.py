@@ -181,7 +181,6 @@ def test_build_agent_wires_local_models_into_enhanced_only(monkeypatch, snapshot
     from benchmarks import arms
     from benchmarks.cost import Providers
     from backend.voice.clock import VirtualClock
-    from backend.voice.relay import RuleBasedPrefix
     from backend.voice.stt import ScriptOracle
 
     turn, emo = SmartTurnDetector(), object()
@@ -194,5 +193,5 @@ def test_build_agent_wires_local_models_into_enhanced_only(monkeypatch, snapshot
 
     enhanced, baseline = build("enhanced"), build("baseline")
     assert enhanced.turn_detector is turn and enhanced.emotion_model is emo
-    assert isinstance(enhanced.prefix_model, RuleBasedPrefix)
+    assert enhanced.prefix_model is None  # the reply's own first sentence is the lead-in; no canned prefix
     assert baseline.turn_detector.name == "text" and baseline.emotion_model is None and baseline.prefix_model is None

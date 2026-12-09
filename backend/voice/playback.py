@@ -68,6 +68,7 @@ class Speaker:
         self.text_log: list[TextEvent] = []
         self._events: dict[int, TextEvent] = {}
         self.duck_db = 0.0
+        self.paused = False  # hold the current position (the user may only be saying "mhm")
         self._recent_db: collections.deque[float] = collections.deque(maxlen=5)
 
     def open(self, kind: str, text: str, *, turn: int = 0, gain_db: float = 0.0) -> Segment:
@@ -107,7 +108,7 @@ class Speaker:
             if done.end_ms is None:
                 done.end_ms = t_ms
         frame = SILENCE_FRAME
-        if self._queue:
+        if self._queue and not self.paused:
             seg = self._queue[0]
             chunk = bytes(seg.audio[seg.played_bytes : seg.played_bytes + FRAME_BYTES])
             if len(chunk) == FRAME_BYTES or (seg.closed and chunk):
@@ -142,5 +143,5 @@ class Speaker:
                 seg.end_ms = t_ms if seg.start_ms is not None else None
                 cut.append(seg)
         self._queue = kept
-        self.duck_db = 0.0
+        self.duck_db, self.paused = 0.0, False
         return cut

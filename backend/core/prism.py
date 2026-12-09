@@ -307,16 +307,13 @@ def describe_delivery(d: Delivery) -> str:
 
 
 def shape_text(text: str, d: Delivery | None, *, headline: bool = False) -> str:
-    """Text-side prosody shaping: calm styles never exclaim; a strongly upbeat headline may; patient delivery gets a
-    breath after the opening clause."""
+    """Text-side prosody shaping: calm styles never exclaim; a strongly upbeat headline may."""
     if d is None:
         return text
     if d.feeling in CALM_STYLES:
         text = text.replace("!", ".")
     elif d.feeling == "upbeat" and d.intensity >= 0.6 and headline and text.endswith(".") and not text.endswith("..."):
         text = text[:-1] + "!"
-    if d.patient and headline:
-        text = re.sub(r",\s+", "... ", text, count=1)
     return text
 
 

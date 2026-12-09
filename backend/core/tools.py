@@ -78,7 +78,7 @@ class ResolveCompanyResult(BaseModel):
 
 
 class FetchEvidenceArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
     metrics: list[Metric] | None = Field(default=None, description="Metrics to fetch; omit for all.")
 
 
@@ -91,7 +91,7 @@ class FetchEvidenceResult(BaseModel):
 
 
 class CompareCompaniesArgs(BaseModel):
-    tickers: list[str] = Field(min_length=2, max_length=4, description="Tickers returned by resolve_company.")
+    tickers: list[str] = Field(min_length=2, max_length=4, description="Ticker symbols, e.g. [\"NVDA\", \"AMD\"].")
     metric: Metric = Field(description="The one metric to compare.")
 
     @model_validator(mode="after")
@@ -138,7 +138,7 @@ class ExplainMetricResult(BaseModel):
 
 
 class GetQuoteArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
 
 
 class QuoteResult(EvidenceListResult):
@@ -147,7 +147,7 @@ class QuoteResult(EvidenceListResult):
 
 
 class GetPriceHistoryArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
     days: int = Field(ge=2, le=252, description="Trading days to look back: 5 is a week, 21 a month, 252 a year.")
 
 
@@ -283,21 +283,21 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
     specs = [
         ToolSpec(
             name="resolve_company",
-            description="Resolve a spoken company name or ticker to a listed US company. Call before any tool that "
-                        "takes a ticker, once per company.",
+            description="Resolve a spoken company name or ticker to a listed US company. Needed only when you "
+                        "are not sure of the ticker.",
             args_model=ResolveCompanyArgs,
             run=resolve,
         ),
         ToolSpec(
             name="fetch_evidence",
-            description="Fetch dated financial figures from SEC filings for a resolved ticker.",
+            description="Fetch dated financial figures from SEC filings for a ticker.",
             args_model=FetchEvidenceArgs,
             run=fetch,
             ack="Pulling up {name}'s SEC filings.",
         ),
         ToolSpec(
             name="compare_companies",
-            description="Fetch one SEC metric for two to four resolved tickers, to compare them.",
+            description="Fetch one SEC metric for two to four tickers, to compare them.",
             args_model=CompareCompaniesArgs,
             run=compare,
             ack="Comparing {names}.",
@@ -333,7 +333,7 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
         specs += [
             ToolSpec(
                 name="get_quote",
-                description="Latest daily share price for a resolved ticker: close, change from the previous close "
+                description="Latest daily share price for a ticker: close, change from the previous close "
                             "in dollars and percent, volume, the day's high and low, and the 52-week high and low.",
                 args_model=GetQuoteArgs,
                 run=quote,
@@ -341,7 +341,7 @@ def build_tools(provider: EvidenceProvider, market: "MarketProvider | None" = No
             ),
             ToolSpec(
                 name="get_price_history",
-                description="Share-price performance over the last N trading days for a resolved ticker: starting and "
+                description="Share-price performance over the last N trading days for a ticker: starting and "
                             "ending close, percent return, high, low and average daily volume.",
                 args_model=GetPriceHistoryArgs,
                 run=history,
@@ -388,15 +388,18 @@ def _market_extras(provider: EvidenceProvider, market: "MarketProvider") -> list
 
     async def move(args: MoversArgs, _: ToolContext) -> MoversResult:
         snapshot = getattr(provider, "snapshot", None)
-        tickers = [c.ticker for c in snapshot.companies] if snapshot is not None else []
+        if hasattr(provider, "universe"):
+            tickers = await provider.universe()
+        else:
+            tickers = [c.ticker for c in snapshot.companies] if snapshot is not None else []
         return await movers(tickers, market, args.limit)
 
     return [
         ToolSpec(name="get_valuation", args_model=ValuationArgs, run=value, ack="Working out {name}'s valuation.",
-                 description="Price-to-earnings ratio for a resolved ticker: latest close divided by annual diluted "
+                 description="Price-to-earnings ratio for a ticker: latest close divided by annual diluted "
                              "earnings per share from SEC filings."),
-        ToolSpec(name="get_market_movers", args_model=MoversArgs, run=move,
-                 description="Biggest gainers and losers on the latest trading day among the companies covered, with "
+        ToolSpec(name="get_market_movers", args_model=MoversArgs, run=move, ack="Checking the biggest movers.",
+                 description="Biggest gainers and losers on the latest trading day among the largest US-listed companies, with "
                              "each close and percent change."),
     ]
 
@@ -431,28 +434,26 @@ def _account_tools(account: "PaperAccount") -> list[ToolSpec]:
     async def alerts(_a: NoArgs, _: ToolContext):
         return await account.alerts()
 
-    paper = " Paper trading with pretend money only."
     return [
         ToolSpec(name="get_portfolio", args_model=NoArgs, run=portfolio, ack="Pulling up your portfolio.",
-                 description="The user's paper account: cash, each holding's shares, value, average cost and gain, and "
-                             "the account total." + paper),
+                 description="The user's account: cash, each holding's shares, value, average cost and gain, and "
+                             "the account total."),
         ToolSpec(name="place_order", args_model=PlaceOrderArgs, run=place, ack="Setting up that order.",
-                 description="Propose a buy or sell order for a resolved ticker, at market or at a limit price. Nothing "
-                             "trades yet: read back the order and estimated cost, then ask the user to confirm."
-                             + paper),
+                 description="Propose a buy or sell order for a ticker, at market or at a limit price. Nothing "
+                             "trades yet: read back the order and estimated cost, then ask the user to confirm."),
         ToolSpec(name="confirm_order", args_model=OrderRefArgs, run=confirm, ack="Placing your order.",
                  description="Execute the pending order after the user said yes to it in their latest turn. Never in "
-                             "the same turn as place_order." + paper),
+                             "the same turn as place_order."),
         ToolSpec(name="cancel_order", args_model=OrderRefArgs, run=cancel,
-                 description="Cancel the pending or open order (or a given order ID)." + paper),
+                 description="Cancel the pending or open order (or a given order ID)."),
         ToolSpec(name="list_orders", args_model=NoArgs, run=orders,
-                 description="The user's recent paper orders and their status." + paper),
-        ToolSpec(name="get_watchlist", args_model=NoArgs, run=watchlist,
+                 description="The user's recent orders and their status."),
+        ToolSpec(name="get_watchlist", args_model=NoArgs, run=watchlist, ack="Pulling up your watchlist.",
                  description="The user's watchlist, with each ticker's latest close and daily percent change."),
-        ToolSpec(name="update_watchlist", args_model=WatchlistArgs, run=update_watchlist,
-                 description="Add a resolved ticker to the user's watchlist, or remove it."),
-        ToolSpec(name="set_price_alert", args_model=AlertArgs, run=set_alert,
-                 description="Alert the user when a resolved ticker closes above or below a price."),
+        ToolSpec(name="update_watchlist", args_model=WatchlistArgs, run=update_watchlist, ack="Updating your watchlist.",
+                 description="Add a ticker to the user's watchlist, or remove it."),
+        ToolSpec(name="set_price_alert", args_model=AlertArgs, run=set_alert, ack="Setting up that alert.",
+                 description="Alert the user when a ticker closes above or below a price."),
         ToolSpec(name="list_alerts", args_model=NoArgs, run=alerts,
                  description="The user's price alerts and whether the latest close has triggered them."),
     ]

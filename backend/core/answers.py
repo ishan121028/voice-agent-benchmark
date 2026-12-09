@@ -220,9 +220,11 @@ def _shares(v: float) -> str:
 def compose_order(result: dict, name: str | None = None) -> str:
     status, order = result.get("status"), result.get("order") or {}
     if "error" in result:
-        return "Sorry, I couldn't reach your paper account just now."
+        return "Sorry, I couldn't reach your account just now."
     if status in ("no_order", "rejected") or not order:
         msg = result.get("message", "There's no order to act on.")
+        if name and result.get("ticker"):
+            msg = msg.replace("that company", name)
         cites = _cite(*(Evidence.model_validate(x) for x in result.get("evidence", [])))
         return f"{msg.rstrip('.')} {cites}." if cites else msg
     ev = {e.metric.split("_", 1)[1] if e.metric.startswith("order") else e.metric: e
@@ -232,16 +234,16 @@ def compose_order(result: dict, name: str | None = None) -> str:
     what = f"{order['side']} {_shares(order['quantity'])} of {who}"
     if status == "needs_confirmation":
         limit = ev.get("limit_price")
-        line = f"That's a paper order to {what}"
+        line = f"That's an order to {what}"
         if limit:
             line += f" with a limit of ${limit.value:,.2f}"
         cites = _cite(qty, limit, price, total)
         if price and total:
             line += f", about {_money(total.value)} at the last close of ${price.value:,.2f}"
-        return f"{line} {cites}. It's pretend money. Shall I place it?"
+        return f"{line} {cites}. Shall I place it?"
     if status == "filled":
         cash = ev.get("cash")
-        tail = f" You have {_money(cash.value)} of pretend cash left {_cite(cash)}." if cash else ""
+        tail = f" You have {_money(cash.value)} of cash left {_cite(cash)}." if cash else ""
         return (f"Done. You {'bought' if order['side'] == 'buy' else 'sold'} {_shares(order['quantity'])} of {who} "
                 f"at ${price.value:,.2f}, {_money(total.value)} in total {_cite(qty, price, total)}.{tail}")
     if status == "open":
@@ -255,17 +257,17 @@ def compose_order(result: dict, name: str | None = None) -> str:
 
 def compose_portfolio(result: dict) -> str:
     if "error" in result:
-        return "Sorry, I couldn't open your paper account just now."
+        return "Sorry, I couldn't open your account just now."
     ev = _evs(result)
     cash, total = ev["account_cash"], ev["account_total_value"]
     holdings = result.get("holdings", [])
     if not holdings:
-        return (f"Your paper account is all cash: {_money(cash.value)} {_cite(cash)}. "
+        return (f"Your account is all cash: {_money(cash.value)} {_cite(cash)}. "
                 "You haven't bought anything yet.")
     by_ticker = {}
     for e in (Evidence.model_validate(x) for x in result["evidence"]):
         by_ticker.setdefault(e.ticker, {})[e.metric] = e
-    parts = [f"Your paper account is worth {_money(total.value)} {_cite(total)}."]
+    parts = [f"Your account is worth {_money(total.value)} {_cite(total)}."]
     for h in holdings[:3]:
         m = by_ticker[h["ticker"]]
         value, gain = m["position_value"], m["position_gain_pct"]
@@ -331,12 +333,12 @@ def compose_movers(result: dict) -> str:
 def compose_orders(result: dict) -> str:
     orders = result.get("orders", [])
     if not orders:
-        return "You don't have any paper orders yet."
+        return "You don't have any orders yet."
     counts: dict[str, int] = {}
     for o in orders:
         counts[o["status"]] = counts.get(o["status"], 0) + 1
     words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
     summary = ", ".join(f"{words.get(n, 'several')} {status}" for status, n in counts.items())
     last = orders[0]
-    return (f"Your recent paper orders: {summary}. The latest was to {last['side']} {last['ticker']}, "
+    return (f"Your recent orders: {summary}. The latest was to {last['side']} {last['ticker']}, "
             f"and it's {last['status']}.")

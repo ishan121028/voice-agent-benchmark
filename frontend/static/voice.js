@@ -118,7 +118,7 @@ function renderAccount(a) {
 async function loadAccount() { renderAccount(await api('/api/account')); }
 
 $('reset').onclick = async () => {
-  if (!confirm('Clear your practice portfolio and start again with $100,000?')) return;
+  if (!confirm('Clear your portfolio and start again with $100,000?')) return;
   renderAccount(await api('/api/account', { method: 'POST', body: JSON.stringify({ action: 'reset' }) }));
 };
 

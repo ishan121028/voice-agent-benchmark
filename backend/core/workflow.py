@@ -7,9 +7,10 @@ runs tools through the JobManager, and refuses answers that are not grounded in 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Callable, Literal, TypedDict
+from typing import Any, Awaitable, Callable, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
@@ -22,7 +23,7 @@ from .jobs import JobFailedError, JobManager
 from .llm import SYSTEM_PROMPT, VALIDATOR_PREFIX, ReasoningLLM, ToolCall
 from . import paralinguistics
 from .policy import Rejection, validate_tool_call
-from .tools import EvidenceListResult, FetchEvidenceResult, ResolveCompanyResult, ToolSpec
+from .tools import EvidenceListResult, FetchEvidenceResult, ResolveCompanyArgs, ResolveCompanyResult, ToolSpec
 from .trace import Tracer
 
 Phase = Literal["RESOLVE_COMPANY", "FETCH_EVIDENCE", "SYNTHESIZE", "RESPOND"]
@@ -51,6 +52,8 @@ class ResearchState(TypedDict, total=False):
     streamed: list[str] | None  # sentences of the latest draft already voiced (streaming only)
     stream_failed: bool  # the latest draft had a sentence that failed grounding mid-stream
     attributes: dict[str, str] | None  # serialized paralinguistic prediction for this turn: {user, reply}
+    continues_previous: bool  # this utterance completes the previous one, which got no reply: replace it
+    named: list[str]  # "Tesla is TSLA" for companies named in this utterance
 
 
 ACCOUNT_COMPOSERS: dict[str, Callable[[dict, str], str]] = {
@@ -80,6 +83,26 @@ class WorkflowDeps:
     paralinguistic: bool = False
     memory_prompt: Callable[[], str | None] | None = None  # long-term memory about the user, recalled every turn
     on_turn_start: Callable[[str], None] | None = None  # e.g. the paper account tracks turns to own order confirmation
+    # A plain yes or no to a pending order goes straight to confirm_order / cancel_order: a trade should not hinge
+    # on the model reading a one-word reply right, and it saves an LLM round trip.
+    order_reply_tool: Callable[[str], str | None] | None = None
+    # Companies named outright in the utterance, linked before the model runs so it can skip resolve_company.
+    mentions: Callable[[str], Awaitable[list[Any]]] | None = None
+
+
+ORDER_TOOLS = ("place_order", "confirm_order", "cancel_order")
+_TICKER_ARG = re.compile(r"^[A-Z][A-Z.\-]{0,5}$")
+
+
+def _tickers_in(arguments: str) -> list[str]:
+    try:
+        raw = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(raw, dict):
+        return []
+    found = [raw.get("ticker"), *(raw.get("tickers") or [])]
+    return [t for t in found if isinstance(t, str) and _TICKER_ARG.match(t)]
 
 
 def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
@@ -94,15 +117,30 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             emit(state, "fsm_transition", from_phase=state.get("phase"), to_phase=to)
         return to
 
-    def start_turn(state: ResearchState) -> dict[str, Any]:
+    async def start_turn(state: ResearchState) -> dict[str, Any]:
         emit(state, "turn_started", user_text=state["user_text"])
         if deps.on_turn_start is not None:
             deps.on_turn_start(state["user_text"])
-        history = [*state.get("history", []), {"role": "user", "content": state["user_text"], "revision": state["revision"]}]
-        return {
+        history = list(state.get("history", []))
+        if state.get("continues_previous") and history and history[-1]["role"] == "user":
+            history.pop()  # the user_text already includes it
+        history.append({"role": "user", "content": state["user_text"], "revision": state["revision"]})
+        resolved = dict(state.get("resolved", {}))
+        named: list[str] = []
+        if deps.mentions is not None:
+            try:
+                found = await deps.mentions(state["user_text"])
+            except Exception:  # noqa: BLE001 - linking is a shortcut; resolve_company still works without it
+                found = []
+            for c in found:
+                resolved.setdefault(c.ticker, c.model_dump())
+                named.append(f"{c.name} is {c.ticker}")
+            if named:
+                emit(state, "companies_named", named=named)
+        return {"named": named,
             "history": history, "scratch": [], "llm_calls": 0, "tool_calls": 0, "answer_attempts": 0,
             "response": None, "phase": transition({**state, "phase": None}, "RESOLVE_COMPANY"),
-            "resolved": state.get("resolved", {}), "evidence": state.get("evidence", {}),
+            "resolved": resolved, "evidence": state.get("evidence", {}),
             "stale_ids": state.get("stale_ids", []), "company": state.get("company"),
             "voice_cues": state.get("voice_cues"), "preamble_spoken": bool(state.get("opener_spoken")),
             "opener_spoken": bool(state.get("opener_spoken")), "streamed": None, "stream_failed": False,
@@ -119,6 +157,8 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
     def context_message(state: ResearchState) -> dict[str, str]:
         resolved = ", ".join(f"{t} ({c['name']})" for t, c in state["resolved"].items()) or "none"
         content = f"Today's date: {deps.today.isoformat()}. Companies resolved this session: {resolved}."
+        if state.get("named"):
+            content += f" Named in this message: {'; '.join(state['named'])}; use these tickers directly."
         if state.get("voice_cues"):
             content += f" How the user sounded this turn: {state['voice_cues']}."
         if state.get("opener_spoken"):
@@ -133,6 +173,11 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         if state["llm_calls"] >= MAX_LLM_CALLS_PER_TURN:
             emit(state, "llm_budget_exceeded", llm_calls=state["llm_calls"])
             return Command(goto="fallback")
+        direct = deps.order_reply_tool(state["user_text"]) if deps.order_reply_tool and not state["scratch"] else None
+        if direct in deps.tools:
+            emit(state, "direct_order_reply", tool=direct)
+            call = {"id": f"direct-{state['revision']}", "type": "function", "function": {"name": direct, "arguments": "{}"}}
+            return Command(goto="tools", update={"scratch": [{"role": "assistant", "content": None, "tool_calls": [call]}]})
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             *([{"role": "system", "content": paralinguistics.PROMPT}] if deps.paralinguistic else []),
@@ -148,7 +193,8 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                                    "user": attrs.user, "reply": attrs.reply, "intensity": attrs.intensity})
 
         gate = None
-        if deps.stream:
+        # A retry after a rejected draft is not streamed: the user already heard any preamble from the first try.
+        if deps.stream and not state["answer_attempts"]:
             known = {k: Evidence.model_validate(v) for k, v in state["evidence"].items()}
             gate = SentenceGate(known, lambda text: deps.on_event("say", {"session_id": state["session_id"], "revision": state["revision"], "text": text}))
             feed = gate.feed
@@ -163,8 +209,11 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 feed(resp.content or "")
             if stripper is not None:
                 stripper.finish()
-            if not (resp.tool_calls and state.get("opener_spoken")):
-                gate.finish()  # with an opener already spoken, a held-back tool-call preamble is dropped
+            # A held-back tool-call preamble is dropped when an opener was already spoken, and before order tools:
+            # "Cancelling that now" must not be said before the broker has answered.
+            if not (resp.tool_calls and (state.get("opener_spoken")
+                                         or any(c.name in ORDER_TOOLS for c in resp.tool_calls))):
+                gate.finish()
         else:
             resp = await deps.llm.complete(messages, tool_schemas)
         attrs = None
@@ -187,6 +236,8 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         if attrs is not None:
             update["attributes"] = {"user": attrs.user, "reply": attrs.reply, "intensity": attrs.intensity}
             emit(state, "paralinguistics", user=attrs.user, reply=attrs.reply)
+        if gate is None and deps.stream:
+            update["streamed"] = None
         if gate is not None:
             if resp.tool_calls:
                 update["preamble_spoken"] = state.get("preamble_spoken", False) or bool(gate.spoken)
@@ -206,8 +257,16 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         stale_ids = list(state["stale_ids"])
         company, phase, count = state.get("company"), state["phase"], state["tool_calls"]
         scratch = list(state["scratch"])
+        acked: set[str] = set()
 
         for call in calls:
+            for ticker in _tickers_in(call.arguments):
+                if ticker not in resolved and "resolve_company" in deps.tools:
+                    found = await _resolve_exact(ticker)
+                    if found is not None:
+                        resolved[ticker] = found
+                        company = found
+                        emit(state, "ticker_resolved", ticker=ticker, name=found["name"])
             known = {k: Evidence.model_validate(v) for k, v in evidence.items()}
             checked = validate_tool_call(call, deps.tools, resolved_tickers=set(resolved), tool_calls_this_turn=count,
                                          known_evidence=known)
@@ -223,8 +282,10 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             if spec.ack and not state.get("preamble_spoken"):
                 names = [resolved[t]["name"].rstrip(".") for t in getattr(checked, "tickers", None) or [getattr(checked, "ticker", "")]
                          if t in resolved]
-                if names:
-                    text = spec.ack.format(name=names[0], names=" and ".join(names))
+                text = (spec.ack if "{" not in spec.ack
+                        else spec.ack.format(name=names[0], names=" and ".join(names)) if names else "")
+                if text and text not in acked:
+                    acked.add(text)
                     deps.on_event("ack", {"session_id": state["session_id"], "revision": state["revision"], "text": text})
             try:
                 job = await jobs.run(
@@ -250,10 +311,39 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             content = {"tool": call.name, "request_id": job.request_id, **result.model_dump(mode="json")}
             scratch.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(content)})
 
-        return Command(goto="reason", update={
-            "scratch": scratch, "resolved": resolved, "evidence": evidence, "stale_ids": stale_ids,
-            "company": company, "phase": phase, "tool_calls": count,
-        })
+        update = {"scratch": scratch, "resolved": resolved, "evidence": evidence, "stale_ids": stale_ids,
+                  "company": company, "phase": phase, "tool_calls": count}
+        reply = order_reply({**state, **update}, len(calls))
+        if reply is not None:
+            return Command(goto="respond", update={**update, "response": reply})
+        return Command(goto="reason", update=update)
+
+    async def _resolve_exact(ticker: str) -> dict[str, Any] | None:
+        try:
+            result = await deps.tools["resolve_company"].run(ResolveCompanyArgs(query=ticker), {})
+        except Exception:  # noqa: BLE001 - the validator then asks the model to resolve it
+            return None
+        if isinstance(result, ResolveCompanyResult) and result.status == "resolved" \
+                and result.candidates[0].ticker == ticker:
+            return result.candidates[0].model_dump()
+        return None
+
+    def order_reply(state: ResearchState, n_calls: int) -> dict[str, Any] | None:
+        """Place, confirm and cancel replies are read back from a fixed template, not a second LLM call: faster,
+        and the user hears exactly what will trade. Anything else (errors, several tools) goes back to the model."""
+        msgs = [json.loads(m["content"]) for m in state["scratch"][-n_calls:] if m.get("role") == "tool"]
+        acted = [r for r in msgs if r.get("tool") != "resolve_company"]
+        if len(acted) != 1 or acted[0].get("tool") not in ORDER_TOOLS or "error" in acted[0]:
+            return None
+        account = account_fallback(state)
+        if account is None:
+            return None
+        text, known = account
+        report = check_answer(text, known)
+        if not report.ok:
+            return None
+        emit(state, "template_reply", tool=acted[0]["tool"])
+        return {"text": text, "spoken_text": report.spoken_text, "cited_ids": report.cited_ids, "source": "template"}
 
     def check_draft(state: ResearchState) -> Command:
         draft = state["scratch"][-1]["content"]
@@ -282,7 +372,11 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         feedback = {"role": "user", "content": f"{VALIDATOR_PREFIX} Your answer failed grounding checks: "
                     + "; ".join(report.errors) + ". Rewrite it following the grounding rules: end every sentence that has a "
                     "figure or date with the evidence ID(s) it came from, copied exactly from the tool results, e.g. "
-                    "\"It closed at $150.57 on December 3, 2026 [NVDA-close-D-2026-12-03].\""}
+                    "\"It closed at $150.57 on December 3, 2026 [NVDA-close-D-2026-12-03].\" The user never hears "
+                    "this check, so don't apologize."}
+        if streamed:
+            feedback["content"] += (f" They already heard: \"{' '.join(streamed)}\". Continue straight on from there "
+                                    "without repeating it.")
         return Command(goto="reason", update={"answer_attempts": attempts, "scratch": [*state["scratch"], feedback]})
 
     def account_fallback(state: ResearchState) -> tuple[str, dict[str, Evidence]] | None:
@@ -357,7 +451,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
     graph = StateGraph(ResearchState)
     graph.add_node("start_turn", start_turn)
     graph.add_node("reason", reason, destinations=("tools", "check_answer", "fallback"))
-    graph.add_node("tools", tools, destinations=("reason",))
+    graph.add_node("tools", tools, destinations=("reason", "respond"))
     graph.add_node("check_answer", check_draft, destinations=("respond", "reason", "fallback"))
     graph.add_node("fallback", fallback)
     graph.add_node("respond", respond)

@@ -206,7 +206,7 @@ class OpenAITTS:
     def __init__(self, *, api_key: str | None = None, model: str | None = None, voice: str | None = None,
                  timeout_s: float = 15.0, client: Any = None) -> None:
         self.model = model or os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
-        self.voice = voice or os.getenv("OPENAI_TTS_VOICE", "coral")
+        self.voice = voice or os.getenv("OPENAI_TTS_VOICE", "marin")
         self.timeout_s = timeout_s
         self.chars = 0
         self._api_key = api_key
@@ -219,11 +219,11 @@ class OpenAITTS:
             self._client = AsyncOpenAI(api_key=self._api_key or os.getenv("OPENAI_API_KEY"))
 
     # OpenAI's guidance for gpt-4o-mini-tts: describe a persona (voice, tone, emotion, pacing) rather than labels.
-    PERSONA = ("Voice: a friendly, composed financial research analyst talking to a client on the phone. "
-               "Tone: conversational, warm but understated; never excited, theatrical, salesy or sing-song. "
-               "Emotion: low intensity and steady. Each line of a reply is spoken separately, so keep the same "
-               "voice, pitch and energy from line to line. "
-               "Pacing: natural conversational pace, no dramatic pauses. "
+    PERSONA = ("Voice: a relaxed, friendly person who knows markets well, chatting with someone on the phone. "
+               "Tone: natural and conversational, like talking to a friend; not a newsreader, never theatrical, "
+               "salesy or sing-song. Emotion: easy and steady. A reply may arrive in a few pieces, so keep the "
+               "same voice, pitch and energy from piece to piece. "
+               "Pacing: natural and flowing, short pauses only between sentences. "
                "Pronunciation: say figures, percentages and dates clearly.")
     _EMOTION_NOTES = {"calm": "Keep this line even and matter-of-fact."}  # "content"/"neutral": the persona already
     # The reply's style, predicted once per turn by the model that wrote it (ParalinGPT-style serialization).

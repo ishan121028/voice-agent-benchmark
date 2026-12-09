@@ -98,7 +98,7 @@ class OpenAIRealtimeSTT:
         language: str = "en",
         commit_timeout_s: float = 8.0,
     ) -> None:
-        self.model = model or os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
+        self.model = model or os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe")
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.url, self.language, self.commit_timeout_s = url, language, commit_timeout_s
         self.audio_seconds = 0.0

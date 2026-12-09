@@ -116,7 +116,7 @@ def test_prism_vocalizer_is_gentler_for_unsure_callers_and_shapes_text():
     unsure = prism.perceive("um, uh, maybe, I don't know", voiced_ms=3000, span_ms=6000)
     plan = prism.vocalize("reassuring", 0.6, unsure)
     assert plan.patient and plan.speed < 1.0 and "patiently" in plan.note
-    assert prism.shape_text("Good news, revenue doubled!", plan, headline=True) == "Good news... revenue doubled."
+    assert prism.shape_text("Good news, revenue doubled!", plan, headline=True) == "Good news, revenue doubled."
     upbeat = prism.vocalize("upbeat", 0.7, None)
     assert prism.shape_text("Revenue doubled.", upbeat, headline=True) == "Revenue doubled!"
     assert prism.shape_text("Margins held.", upbeat, headline=False) == "Margins held."
@@ -347,7 +347,7 @@ async def test_declining_cancels_and_selling_more_than_held_is_refused(broker):
     reply = await service.handle_utterance("s", "No, wait.")
     assert "cancelled" in reply["spoken_text"] and not account.has_pending()
     reply = await service.handle_utterance("s", "Sell 5 shares of AMD")
-    assert "don't own any" in reply["spoken_text"]
+    assert "don't have any" in reply["spoken_text"]
 
 
 async def test_speculation_never_runs_while_an_order_awaits_a_yes(broker):
@@ -369,22 +369,21 @@ async def test_account_and_market_tools_give_grounded_answers(broker):
         assert reply["source"] == "llm"  # passed the grounding gate, not the fallback
 
 
-async def test_ungrounded_trading_drafts_fall_back_to_the_order_not_to_research(broker):
+async def test_order_read_backs_are_templated_and_a_plain_yes_or_no_skips_the_model(broker):
     from backend.core.llm import LLMResponse, ScriptedLLM, tool_call
     account, _ = broker
-    say = lambda text: LLMResponse(model="scripted", content=text)  # noqa: E731
     act = lambda name, **kw: LLMResponse(model="scripted", tool_calls=[tool_call(name, **kw)])  # noqa: E731
     provider = FixtureProvider()
-    service = ResearchService(ScriptedLLM([
-        act("resolve_company", query="AMD"), act("place_order", ticker="AMD", side="buy", quantity=2),
-        say("Two AMD shares at $480."), say("Still $480 [nope]."),
-        act("cancel_order"), say("Cancelled the $480 order."), say("Cancelled at $480. Nothing traded [AMD-x]."),
-    ]), provider, today=provider.today, market=account.market, account=account)
+    llm = ScriptedLLM([act("place_order", ticker="AMD", side="buy", quantity=2),
+                       act("place_order", ticker="AMD", side="buy", quantity=1)])
+    service = ResearchService(llm, provider, today=provider.today, market=account.market, account=account)
     reply = await service.handle_utterance("s", "Buy 2 shares of AMD")
-    assert reply["source"] == "fallback" and reply["spoken_text"].endswith("Shall I place it?")
-    reply = await service.handle_utterance("s", "No, wait.")
-    assert reply["source"] == "fallback" and "cancelled" in reply["spoken_text"]
-    assert "SEC" not in reply["spoken_text"] and not account.has_pending()
+    assert reply["source"] == "template" and reply["spoken_text"].endswith("Shall I place it?")
+    reply = await service.handle_utterance("s", "No.")
+    assert reply["source"] == "template" and "cancelled" in reply["spoken_text"] and not account.has_pending()
+    await service.handle_utterance("s", "Buy one AMD")
+    reply = await service.handle_utterance("s", "Yeah sure, go ahead.")
+    assert reply["spoken_text"].startswith("Done.") and len(llm.calls) == 2
 
 
 def test_account_api_shows_the_paper_account_and_can_reset(app):
@@ -455,3 +454,21 @@ def test_render_deploy_creates_a_free_service_then_updates_it(monkeypatch):
     assert [m for m, path, _ in calls if path == "/v1/services"] == ["GET"]
     assert ("PUT", "/v1/services/srv/env-vars") in [(m, p) for m, p, _ in calls]
     assert ("GET", "/v1/services/srv/deploys/d2", None) in calls
+
+
+@pytest.mark.parametrize(("heard", "action"), [
+    ("mm Yeah", "confirm_order"), ("Yeb Do it.", "confirm_order"), ("Uh-huh.", "confirm_order"),
+    ("Hmm, no.", "cancel_order"), ("Uh, cancel that.", "cancel_order"),
+    ("Yeah but make it five", None), ("Okay, wait.", None), ("Yes, change it to market", None)])
+def test_mumbled_or_hedged_answers_to_an_order_read_back(heard, action):
+    from backend.core.broker import reply_to_order
+    assert reply_to_order(heard) == action
+
+
+async def test_cancelling_a_filled_order_says_it_already_went_through(broker):
+    account, service = broker
+    await service.handle_utterance("s", "Buy 2 shares of AMD")
+    await service.handle_utterance("s", "Yes.")
+    account.begin_turn("Cancel that order")
+    result = await account.cancel(OrderRefArgs())
+    assert "already went through" in result.message and "sell the 2 shares" in result.message

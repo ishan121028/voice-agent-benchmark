@@ -45,7 +45,7 @@ def validate_tool_call(
     if unresolved:
         return Rejection(
             code="unresolved_ticker",
-            message=f"{', '.join(unresolved)} has not been resolved this session; call resolve_company first.",
+            message=f"{', '.join(unresolved)} is not a listed ticker I could confirm; call resolve_company with the company name.",
         )
     if isinstance(args, CalculateArgs):
         known = known_evidence or {}

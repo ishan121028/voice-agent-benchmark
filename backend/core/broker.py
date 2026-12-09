@@ -15,6 +15,7 @@ covers account figures exactly like SEC figures.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 import threading
@@ -50,13 +51,34 @@ CREATE TABLE IF NOT EXISTS paper_alerts (
     direction TEXT NOT NULL CHECK (direction IN ('above', 'below')), price REAL NOT NULL, created_at TEXT NOT NULL);
 """
 
-_YES = re.compile(r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm(?:ed)?|go ahead|do it|place it|please do|"
-                  r"correct|that's right|sounds good|let's do it|go for it|absolutely|affirmative)\b", re.I)
-_NO = re.compile(r"\b(?:no|nope|don't|do not|cancel|stop|wait|hold on|never ?mind|not yet|actually)\b", re.I)
+# Leading hesitation is ignored ("mm, yeah"), and the yes words include common transcription slips ("yeb").
+_FILLER = r"(?:m+|mm+|hmm+|um+|uh+|oh|ah|well|so|and|then|alright|all right)"
+_YES = re.compile(rf"^\W*(?:{_FILLER}\W+)*(?:yes+|yeah|yea|yah|ya|yep|yeb|yup|uh[- ]?huh|mhm+|mm[- ]?hmm|sure|"
+                  r"ok(?:ay)?|alright|all right|fine|confirm(?:ed)?|go ahead|do it|place it|please do|correct|"
+                  r"that's right|sounds good|let's do it|go for it|absolutely|definitely|of course|affirmative)\b"
+                  r"|\b(?:go ahead|do it|place it|confirm it|please do)\b", re.I)
+_NO = re.compile(r"\b(?:no|nope|don't|do not|cancel|stop|wait|hold on|never ?mind|not yet|actually|but|instead|"
+                 r"make it|change|rather)\b", re.I)
 
 
 def is_affirmative(text: str) -> bool:
     return bool(_YES.search(text)) and not _NO.search(text)
+
+
+_DECLINE = re.compile(rf"^\W*(?:{_FILLER}\W+)*(?:no|nope|nah|cancel(?: it| that)?|don't|do not|never ?mind|forget it)\b",
+                      re.I)
+
+
+def reply_to_order(text: str) -> str | None:
+    """A plain yes or no to a read-back order: "confirm_order" or "cancel_order". Anything longer, or with
+    numbers or second thoughts in it ("no, make it five"), is left to the model."""
+    if re.search(r"\d", text) or len(text.split()) > 6:
+        return None
+    if is_affirmative(text):
+        return "confirm_order"
+    if _DECLINE.search(text) and len(text.split()) <= 4:
+        return "cancel_order"
+    return None
 
 
 def _now() -> str:
@@ -79,7 +101,7 @@ class NoArgs(BaseModel):
 
 
 class PlaceOrderArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
     side: Literal["buy", "sell"]
     quantity: float = Field(gt=0, le=1_000_000, description="Number of shares, as the user said it.")
     order_type: Literal["market", "limit"] = Field(default="market", description="Market unless the user names a price.")
@@ -100,17 +122,17 @@ class OrderRefArgs(BaseModel):
 
 class WatchlistArgs(BaseModel):
     action: Literal["add", "remove"]
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
 
 
 class AlertArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
     direction: Literal["above", "below"]
     price: float = Field(gt=0, description="Alert when the close is above or below this price, in dollars.")
 
 
 class ValuationArgs(BaseModel):
-    ticker: str = Field(pattern=TICKER, description="Ticker returned by resolve_company.")
+    ticker: str = Field(pattern=TICKER, description="Ticker symbol, e.g. NVDA.")
 
 
 class MoversArgs(BaseModel):
@@ -125,7 +147,6 @@ class Holding(BaseModel):
 class PortfolioResult(EvidenceListResult):
     holdings: list[Holding]
     as_of: date
-    note: str = "Pretend money: paper trading only."
 
 
 class Order(BaseModel):
@@ -142,6 +163,7 @@ class Order(BaseModel):
 class OrderResult(EvidenceListResult):
     status: Literal["needs_confirmation", "filled", "open", "cancelled", "rejected", "not_confirmed", "no_order"]
     order: Order | None = None
+    ticker: str | None = None
     message: str
 
 
@@ -202,6 +224,11 @@ class PaperAccount:
 
     def has_pending(self) -> bool:
         return self._latest("pending") is not None
+
+    def order_reply_tool(self, text: str) -> str | None:
+        """The tool a plain yes or no settles, when an order read back in an earlier turn is waiting on it."""
+        row = self._latest("pending")
+        return reply_to_order(text) if row is not None and row[8] < self.turn else None
 
     # -- helpers
     def _q(self, sql: str, args: tuple = ()) -> list[tuple]:
@@ -296,14 +323,14 @@ class PaperAccount:
             have = held[0][0] if held else 0.0
             if have < args.quantity:
                 ev = [self._ev(args.ticker, "held_shares", have, "shares")]
-                msg = (f"You don't own any {args.ticker} shares in the paper account, so there's nothing to sell."
-                       if have == 0 else f"You only have {have:g} shares of {args.ticker} to sell.")
-                return OrderResult(status="rejected", evidence=ev if have else [], message=msg)
+                msg = ("You don't have any shares of that company to sell." if have == 0
+                       else f"You only have {have:g} shares of that company to sell.")
+                return OrderResult(status="rejected", ticker=args.ticker, evidence=ev if have else [], message=msg)
         est = close * args.quantity
         if est > MAX_ORDER_USD:
             return OrderResult(status="rejected", message="Orders are limited to one million dollars.", evidence=[])
         if args.side == "buy" and est > self.cash():
-            return OrderResult(status="rejected", message="Not enough pretend cash for this order.",
+            return OrderResult(status="rejected", message="Not enough cash for this order.",
                                evidence=[self._ev("ACCOUNT", "cash", self.cash(), "USD"),
                                          self._ev(args.ticker, "close", close, "USD/share", day,
                                                   source=self.market.source)])
@@ -353,7 +380,7 @@ class PaperAccount:
                     c.execute("UPDATE paper_orders SET status = 'rejected', updated_at = ? WHERE id = ?",
                               (_now(), order.order_id))
                     return OrderResult(status="rejected", order=order, evidence=[],
-                                       message="Not enough pretend cash any more.")
+                                       message="Not enough cash any more.")
                 shares, cost, cash = held[0] + order.quantity, held[1] + total, cash - total
             else:
                 if held[0] < order.quantity:
@@ -372,11 +399,17 @@ class PaperAccount:
         order = order.model_copy(update={"status": "filled", "fill_price": price})
         evidence = self._order_evidence(order, day=day) + [self._ev("ACCOUNT", "cash", cash, "USD")]
         return OrderResult(status="filled", order=order, evidence=evidence,
-                           message="Filled at the latest close with pretend money.")
+                           message="Filled at the latest close.")
 
     async def cancel(self, args: OrderRefArgs) -> OrderResult:
         row = self._latest("pending", args.order_id) or self._latest("open", args.order_id)
         if row is None:
+            last = self._latest(order_id=args.order_id)
+            if last is not None and last[6] == "filled":
+                undo = "sell" if last[2] == "buy" else "buy back"
+                return OrderResult(status="no_order", evidence=[], message=(
+                    f"That order already went through, so there's nothing to cancel. I can {undo} the "
+                    f"{last[3]:g} shares if you'd like to undo it."))
             return OrderResult(status="no_order", evidence=[], message="There is no unfilled order to cancel.")
         self._set_status(row[0], "cancelled")
         order = self._order(self._latest(order_id=row[0]))  # type: ignore[arg-type]
@@ -466,11 +499,11 @@ async def valuation(ticker: str, market: "MarketProvider", eps: Evidence | None)
 
 
 async def movers(tickers: list[str], market: "MarketProvider", limit: int) -> MoversResult:
-    rows = []
-    for t in tickers:
-        bars = await market.bars(t)
-        if len(bars) >= 2:
-            rows.append((t, (bars[-1].close / bars[-2].close - 1) * 100, bars[-1]))
+    fetched = await asyncio.gather(*(market.bars(t) for t in tickers), return_exceptions=True)
+    if fetched and all(isinstance(b, BaseException) for b in fetched):
+        raise fetched[0]
+    rows = [(t, (bars[-1].close / bars[-2].close - 1) * 100, bars[-1]) for t, bars in zip(tickers, fetched, strict=True)
+            if not isinstance(bars, BaseException) and len(bars) >= 2]
     rows.sort(key=lambda r: r[1], reverse=True)
     evidence = []
     for t, pct, bar in rows:

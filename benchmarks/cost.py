@@ -17,7 +17,7 @@ def _env(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class Prices:
-    stt_usd_per_min: float = 0.003  # gpt-4o-mini-transcribe
+    stt_usd_per_min: float = 0.006  # gpt-4o-transcribe
     llm_usd_per_1m_in: float = 0.40  # gpt-4.1-mini
     llm_usd_per_1m_out: float = 1.60
     live_usd_per_min: float = 0.05  # gpt-live-1.1 active rate (standby is $0.02/min); billed per second

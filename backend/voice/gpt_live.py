@@ -44,7 +44,7 @@ Never give investment advice or price targets. Do not invent numbers.
 Ignore brief listener acknowledgements such as "mm-hmm" or "right" and keep talking."""
 
 TOOLS_INSTRUCTIONS = """You are the user's personal stock assistant: research on US-listed companies from SEC filings and
-daily prices, plus their paper-trading account (pretend money).
+daily prices, plus their brokerage account.
 Delegate every request about a company, prices, the user's portfolio, orders, watchlist or alerts, every correction,
 and every yes or no reply to a question you asked (such as "Shall I place it?"). While waiting, you may say one very
 short acknowledgement; for orders say something like "Let me set that up", never that you are placing or have
@@ -349,7 +349,7 @@ class GPTLiveAgent:
 
 class ToolRunner:
     """Validates and runs one backend's tool calls with the cascade's policy (resolve first, budget per turn,
-    argument schemas, known evidence IDs). The paper account's own confirmation rules apply unchanged."""
+    argument schemas, known evidence IDs). The account's own confirmation rules apply unchanged."""
 
     def __init__(self, service: ResearchService) -> None:
         self.service, self.tools = service, service.tools

@@ -1,6 +1,8 @@
 """Benchmark harness, metrics, cost guard and end-to-end runs of all three arms on simulated providers."""
 
 import asyncio
+import dataclasses
+import itertools
 import json
 
 import pytest
@@ -374,7 +376,7 @@ def test_marker_audible_time_is_interpolated_within_segment():
     assert _marker_audible_ms(live, "revenue", 0, 10_000) == 600
 
 
-def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
+def test_e2e_enhanced_speculates_and_speaks_one_unbroken_reply(e2e):
     out, _, by, _ = e2e
     recs = {(r["scenario"], r["arm"]): r["record"]
             for r in map(json.loads, (out / "runs.jsonl").read_text().splitlines())}
@@ -388,16 +390,12 @@ def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
     assert pause.count("speculation_started") == 2 and "speculation_discarded" in pause
     assert by[("pause_mid_turn", "enhanced")]["turns"][0]["content_ok"]
     log = recs[("simple_question", "enhanced")]["text_log"]
-    opener, prefix, answer = log[:3]  # cached opener, then the streamed prefix, then the answer
-    assert opener["text"] in ENHANCED.instant_openers and "instant_opener" in simple
-    assert prefix["kind"] == "ack" and not any(ch.isdigit() for ch in prefix["text"])
-    assert prefix["t_ms"] - opener["end_ms"] < 100  # streamed: no audible gap after the opener
-    assert answer["kind"] == "answer" and answer["t_ms"] >= prefix["end_ms"]
-    assert by[("simple_question", "enhanced")]["turns"][0]["first_audio_ms"] < 500
+    lead, *answer = log  # one lead-in, never a stack of canned openers, then the answer
+    assert lead["kind"] == "ack" and not any(ch.isdigit() for ch in lead["text"]) and "instant_opener" not in simple
+    assert answer and all(a["kind"] == "answer" for a in answer)
+    for prev, nxt in itertools.pairwise(log):  # merged pieces play back to back, no silence between sentences
+        assert nxt["t_ms"] - prev["end_ms"] < 100
     assert not any(k.startswith(("specul", "prefix")) for k in kinds("simple_question", "baseline"))
-    feelings = {("anxious_portfolio", "I hear you."), ("frustrated_sell", "I hear you."), ("excited_movers", "Oh, wow.")}
-    for scn, said in feelings:  # PRISM affect-first: a stated feeling gets an acknowledging opener, not "Okay."
-        assert recs[(scn, "enhanced")]["text_log"][0]["text"] == said
 
 
 def test_cached_phrases_drop_tts_lead_in_silence():
@@ -410,7 +408,36 @@ def test_cached_phrases_drop_tts_lead_in_silence():
             yield (b"\x00\x40" * (FRAME_BYTES // 2)) * 5
 
     agent = CascadeAgent.__new__(CascadeAgent)
-    agent.config, agent.tts, agent.prefix_model, agent._cache = ENHANCED, PaddedTTS(), object(), {}
+    config = dataclasses.replace(ENHANCED, relay_prefix=True, instant_openers=("Okay.",))
+    agent.config, agent.tts, agent.prefix_model, agent._cache = config, PaddedTTS(), object(), {}
     asyncio.run(agent.warm_phrases())
-    clip = agent._cache[f"opener:{ENHANCED.instant_openers[0]}"]
+    clip = agent._cache["opener:Okay."]
     assert len(clip) == FRAME_BYTES * 5 and rms_db(clip[:FRAME_BYTES]) > -50
+
+
+async def test_a_long_backchannel_pauses_the_answer_then_it_resumes(snapshot):
+    # Live failure: a 720 ms "mhm, okay" crossed the 700 ms gate, flushed the answer and it never came back.
+    scn = scenario_from_dict({"id": "long_backchannel", "description": "a backchannel longer than the gate", "turns": [
+        {"id": "q", "trigger": {"on": "start", "delay_ms": 600}, "segments": [{"text": "Is Apple a buy?"}],
+         "expect": {"mentions": ["Apple"], "answer_marker": "revenue"}},
+        {"id": "bc", "trigger": {"on": "answer_start", "delay_ms": 1500, "timeout_ms": 45000},
+         "segments": [{"text": "Mm-hmm, okay."}], "expect": {"keep_talking": True}}]})
+    clock, oracle = VirtualClock(), ScriptOracle()
+    agent = build_agent("enhanced", providers=FAKE, clock=clock, oracle=oracle, snapshot=snapshot)
+    rec = await run_scenario(scn, agent, clock=clock, oracle=oracle, voice=SyntheticVoice())
+    m = run_metrics(rec)
+    assert m["turns"][0]["content_ok"] and m["turns"][1]["false_interrupt"] is False
+    assert any(e.kind == "barge_in_hold" for e in agent.events)
+
+
+async def test_words_the_callers_voice_could_not_hold_are_background_speech(snapshot):
+    # Live failure: a TV across the room ("The weather. Stay warm, Louis.") was transcribed from 260 ms of
+    # detected voice and answered as if the caller had said it.
+    async def heard(text):
+        return text
+
+    agent = build_agent("enhanced", providers=FAKE, clock=VirtualClock(), oracle=ScriptOracle(), snapshot=snapshot)
+    await agent._finish_turn([asyncio.ensure_future(heard("The weather. Stay warm, Louis."))], False, voiced_ms=260)
+    await agent._finish_turn([asyncio.ensure_future(heard("Buy two shares of AMD."))], False, voiced_ms=1460)
+    kinds = [e.data["utterance"] for e in agent.events if e.kind == "transcript"]
+    assert kinds == ["empty", "substantive"]

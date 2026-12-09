@@ -84,9 +84,9 @@ class LoginLimiter:
 
 
 def create_app(factory: AgentFactory, settings: Settings | None = None, store: AppStore | None = None,
-               market: Any = None, today: date | None = None) -> Starlette:
-    """`market` and `today` value the paper accounts shown on the page; they default to the frozen snapshot,
-    and should match what the agents use."""
+               market: Any = None, today: date | Callable[[], date] | None = None) -> Starlette:
+    """`market` and `today` (a date, or a function giving it) value the accounts shown on the page; they default
+    to the frozen snapshot, and should match what the agents use."""
     settings = settings or Settings()
     store = store or AppStore(connect(settings.db_path))
     if today is None or market is None:
@@ -204,7 +204,7 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
 
     # ------------------------------------------------------------ paper account
     async def account(request: Request, user: User) -> Response:
-        acct = PaperAccount(store.broker, user.id, market, today=today)
+        acct = PaperAccount(store.broker, user.id, market, today=today() if callable(today) else today)
         if request.method == "POST" and (await body(request)).get("action") == "reset":
             acct.reset()
         portfolio = await acct.portfolio()
@@ -321,7 +321,7 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
 
 def real_agent_factory() -> AgentFactory:
     """The production voice stack, configured from the environment."""
-    from backend.core.evidence import Snapshot
+    from backend.core.sec import SECProvider
     from backend.voice.stt import ScriptOracle
     from benchmarks.arms import build_agent, preload_local_models
     from benchmarks.cost import Providers
@@ -330,7 +330,7 @@ def real_agent_factory() -> AgentFactory:
                           live="openai", turn=os.getenv("VOICE_TURN", "text"),
                           emotion=os.getenv("VOICE_EMOTION", "none"))
     preload_local_models(providers)
-    snapshot = Snapshot.load()
+    sec = SECProvider()
     prices = None
     if os.getenv("VOICE_MARKET", "live") == "live":
         from backend.core.market import YahooMarket
@@ -339,12 +339,16 @@ def real_agent_factory() -> AgentFactory:
     phrases: dict[str, dict[str, bytes]] = {arm: {} for arm in MODES.values()}
 
     def make(arm: str, clock: Clock, memory: UserMemory | None, broker: tuple[BrokerStore, int] | None = None) -> Any:
-        return build_agent(arm, providers=providers, clock=clock, oracle=ScriptOracle(), snapshot=snapshot,
+        return build_agent(arm, providers=providers, clock=clock, oracle=ScriptOracle(), evidence=sec,
                            market=prices, memory=memory, phrase_cache=phrases[arm], broker=broker)
 
-    make.market, make.today = prices, snapshot.snapshot_date  # type: ignore[attr-defined]
+    make.market, make.today = prices, date.today  # type: ignore[attr-defined]
 
     async def warm() -> None:  # synthesize the cascade's fixed phrases now, not during the first call
+        try:
+            await sec.listings()  # SEC's ticker list, so the first company lookup doesn't wait for it
+        except Exception:
+            log.warning("could not preload the SEC ticker list; the first lookup will fetch it")
         agent = make(MODES["cascade"], Clock(), None)
         await agent.tts.start()
         try:

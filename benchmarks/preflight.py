@@ -27,7 +27,7 @@ Check = tuple[str, bool, str]
 def _models() -> dict[str, str]:
     return {
         "OPENAI_LLM_MODEL": os.getenv("OPENAI_LLM_MODEL", "gpt-4.1-mini"),
-        "OPENAI_STT_MODEL": os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe"),
+        "OPENAI_STT_MODEL": os.getenv("OPENAI_STT_MODEL", "gpt-4o-transcribe"),
         "GPT_LIVE_MODEL": os.getenv("GPT_LIVE_MODEL", "gpt-live-1.1"),
     }
 

@@ -46,7 +46,7 @@ def test_correct_rounded_figure_and_date_pass(evidence):
 @pytest.mark.parametrize("text, error", [
     (f"Revenue was $250 billion [{NVDA_REV}].", "does not match"),
     (f"Revenue was $215 billion [{NVDA_REV}].", "does not match"),  # 215.938 rounds to 216
-    ("Revenue was $215.9 billion.", "has no citation"),
+    ("Revenue was $250 billion.", "does not match"),  # uncited figures must still match retrieved evidence
     ("Revenue was $215.9 billion [NVDA-revenue-A-2099-01-01].", "not in the retrieved evidence"),
     (f"For the year ended January 31, 2026, revenue was $215.9 billion [{NVDA_REV}].", "date"),
     (f"Revenue grew 80% [{NVDA_YOY}].", "does not match"),
@@ -105,17 +105,17 @@ async def test_ambiguous_company_asks_then_resolves(make_service):
 
 # --- policy: the workflow decides what runs ---------------------------------------------------
 
-async def test_fetch_before_resolve_is_rejected(make_service):
+async def test_a_known_ticker_needs_no_resolve_call_but_an_unknown_one_is_rejected(make_service):
     llm = ScriptedLLM([
-        calls(tool_call("fetch_evidence", ticker="NVDA")),
-        calls(tool_call("resolve_company", query="Nvidia")),
+        calls(tool_call("fetch_evidence", ticker="ZZZQ")),
         calls(tool_call("fetch_evidence", ticker="NVDA")),
         say(f"Revenue was $215.9 billion [{NVDA_REV}]."),
     ])
     svc = make_service(llm)
     resp = await svc.handle_utterance("s", "How is Nvidia doing?")
     proposals = svc.tracer.of_type("tool_proposal")
-    assert [p["validation"] for p in proposals] == ["unresolved_ticker", "ok", "ok"]
+    assert [p["validation"] for p in proposals] == ["unresolved_ticker", "ok"]
+    assert [e["ticker"] for e in svc.tracer.of_type("ticker_resolved")] == ["NVDA"]
     assert svc.provider.fetch_calls == ["NVDA"]
     assert "unresolved_ticker" in llm.calls[1][-1]["content"]
     assert resp["status"] == "answer"

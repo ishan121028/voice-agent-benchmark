@@ -26,7 +26,7 @@ from benchmarks.env import load_env  # noqa: E402
 
 CODE = ("pyproject.toml", "uv.lock", "backend/", "benchmarks/", "frontend/", "evals/fixtures/")
 SPACE_FILES = ("Dockerfile", "README.md")  # from deploy/space, placed at the Space root
-PASS_THROUGH = ("OPENAI_LLM_MODEL", "OPENAI_STT_MODEL", "GPT_LIVE_MODEL", "GPT_LIVE_VOICE", "SEC_USER_AGENT",
+PASS_THROUGH = ("OPENAI_LLM_MODEL", "OPENAI_STT_MODEL", "OPENAI_TTS_VOICE", "GPT_LIVE_MODEL", "GPT_LIVE_VOICE", "SEC_USER_AGENT",
                 "MAX_CALL_MINUTES", "CASCADE_MINUTES_PER_DAY", "LIVE_MINUTES_PER_DAY", "VOICE_MARKET")
 DONE, FAILED = {"RUNNING"}, {"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "NO_APP_FILE"}
 
