@@ -17,6 +17,8 @@ dependencies = [
 [project.optional-dependencies]
 # Audio end-of-turn model (Pipecat Smart Turn v3, ONNX) and speech emotion model (emotion2vec+ via FunASR).
 smart-turn = ["onnxruntime>=1.18", "transformers>=4.40", "huggingface-hub>=0.23"]
+# Database backup to a private Hugging Face dataset, for hosts that wipe the disk (Render Free, Spaces).
+backup = ["huggingface-hub>=0.23"]
 emotion = ["funasr>=1.1", "torch>=2.2", "torchaudio>=2.2", "modelscope>=1.15"]
 
 [dependency-groups]

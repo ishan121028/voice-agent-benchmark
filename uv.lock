@@ -3173,6 +3173,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+backup = [
+    { name = "huggingface-hub" },
+]
 emotion = [
     { name = "funasr" },
     { name = "modelscope" },
@@ -3195,6 +3198,7 @@ dev = [
 requires-dist = [
     { name = "funasr", marker = "extra == 'emotion'", specifier = ">=1.1" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "huggingface-hub", marker = "extra == 'backup'", specifier = ">=0.23" },
     { name = "huggingface-hub", marker = "extra == 'smart-turn'", specifier = ">=0.23" },
     { name = "langgraph", specifier = ">=0.6" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=2.0" },
@@ -3210,7 +3214,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.56.0" },
     { name = "websockets", specifier = ">=17.4" },
 ]
-provides-extras = ["smart-turn", "emotion"]
+provides-extras = ["smart-turn", "backup", "emotion"]
 
 [package.metadata.requires-dev]
 dev = [

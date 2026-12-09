@@ -403,3 +403,55 @@ def test_spoken_prices_and_quantities_become_digits():
         "Buy 20 shares at a limit of 480 dollars.")
     assert spoken_numbers("two thousand and five, twenty-five, a hundred") == "2005, 25, 100"
     assert spoken_numbers("one and two, I want a car") == "1 and 2, I want a car"
+
+
+def test_render_deploy_creates_a_free_service_then_updates_it(monkeypatch):
+    import httpx
+
+    from deploy import render
+
+    monkeypatch.setattr(render, "load_env", lambda path: None)
+    monkeypatch.setattr(render, "public_repo_url", lambda: "https://github.com/me/repo")
+    for k, v in {"RENDER_API_KEY": "rnd", "OPENAI_API_KEY": "sk", "HF_TOKEN": "hf", "INVITE_CODE": "inv"}.items():
+        monkeypatch.setenv(k, v)
+    services: list[dict] = []
+    calls: list[tuple[str, str, object]] = []
+
+    def render_api(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else None
+        calls.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/owners":
+            return httpx.Response(200, json=[{"owner": {"id": "own"}}])
+        if req.method == "GET" and req.url.path == "/v1/services":
+            return httpx.Response(200, json=[{"service": s} for s in services])
+        if req.method == "POST" and req.url.path == "/v1/services":
+            services.append({"id": "srv", "name": body["name"], "serviceDetails": {"url": "https://x.onrender.com"}})
+            return httpx.Response(201, json={"service": services[0], "deployId": "d1"})
+        if req.method == "POST" and req.url.path == "/v1/services/srv/deploys":
+            return httpx.Response(201, json={"id": "d2"})
+        if req.method == "PUT":
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"status": "live"})
+
+    def hf_api(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/whoami-v2":
+            return httpx.Response(200, json={"name": "me"})
+        return httpx.Response(409 if services else 200, json={})
+
+    def deploy() -> int:
+        return render.main([], api=httpx.Client(base_url="https://api.render.com/v1",
+                                                transport=httpx.MockTransport(render_api)),
+                           hf=httpx.Client(transport=httpx.MockTransport(hf_api)))
+
+    assert deploy() == 0
+    created = next(b for m, path, b in calls if m == "POST" and path == "/v1/services")
+    assert created["serviceDetails"]["plan"] == "free" and created["serviceDetails"]["runtime"] == "docker"
+    env = {e["key"]: e["value"] for e in created["envVars"]}
+    assert env["BACKUP_REPO"] == "me/stock-voice-agent-data" and env["INVITE_FIRST_ACCOUNT"] == "1"
+    assert ("GET", "/v1/services/srv/deploys/d1", None) in calls
+
+    calls.clear()
+    assert deploy() == 0  # second run: same service, new settings and a fresh deploy
+    assert [m for m, path, _ in calls if path == "/v1/services"] == ["GET"]
+    assert ("PUT", "/v1/services/srv/env-vars") in [(m, p) for m, p, _ in calls]
+    assert ("GET", "/v1/services/srv/deploys/d2", None) in calls

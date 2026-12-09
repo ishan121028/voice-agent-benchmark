@@ -4,6 +4,26 @@ The app is one Python process (Starlette + uvicorn) with a SQLite file for accou
 It needs an `OPENAI_API_KEY`. Browsers only allow the microphone on `https://` pages (or `localhost`), so put it
 behind HTTPS.
 
+## Free and always on, one command: Render
+
+Render's free web service needs no card. It has 512 MB of memory and a tenth of a CPU, and it sleeps after 15
+minutes without visitors; the next visit wakes it in about a minute. That is fine for one person. It runs the light
+Cascade setup (word-based end of turn, no local emotion model), because the local models don't fit in 512 MB.
+
+1. Sign up at https://render.com with GitHub (free, no card). Create a key under Account settings > API keys
+   and add `RENDER_API_KEY=rnd_...` to `.env`.
+2. Optional but recommended: add a free Hugging Face write token as `HF_TOKEN`. The free service has no disk, so
+   without it accounts and memories reset each time it sleeps.
+3. Run:
+
+```bash
+uv run python deploy/render.py
+```
+
+It creates the free service `stock-voice-agent` from this public GitHub repo in Oregon (near OpenAI; change it
+with `--region`). It also sets the settings and the private backup dataset, waits for the build (about 5–10
+minutes) and prints the address and invite code. Push your changes first, then re-run it to redeploy.
+
 ## Free, one command: share from this Mac
 
 `deploy/share.sh` starts the app and a free Cloudflare quick tunnel, then prints a public `https://` address and the
@@ -56,7 +76,7 @@ docker run -d --name voice-agent -p 8080:8080 -v voice-agent-data:/data \
 ```
 
 - Data is kept in the `/data` volume. Back up `/data/app.db` to keep accounts and memories.
-- To add the local Smart Turn model, build with `--build-arg EXTRAS="--extra smart-turn"` and set `VOICE_TURN=smart`.
+- To add the local Smart Turn model, build with `--build-arg EXTRAS="--extra backup --extra smart-turn"` and set `VOICE_TURN=smart`.
 - Health check: `GET /healthz`.
 
 ## HTTPS

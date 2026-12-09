@@ -1,8 +1,8 @@
 # The founder web app. Build:  docker build -t voice-agent .
-# Optional local models: docker build --build-arg EXTRAS="--extra smart-turn" -t voice-agent .  (then VOICE_TURN=smart)
+# Optional local models: docker build --build-arg EXTRAS="--extra backup --extra smart-turn" -t voice-agent .  (then VOICE_TURN=smart)
 FROM python:3.12-slim
 COPY --from=ghcr.io/astral-sh/uv:0.8 /uv /usr/local/bin/uv
-ARG EXTRAS=""
+ARG EXTRAS="--extra backup"
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PYTHONUNBUFFERED=1
 COPY pyproject.toml uv.lock ./
