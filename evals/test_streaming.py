@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
+
 from backend.core.grounding import SentenceGate
 from backend.core.llm import LLMResponse, ScriptedLLM, collect_stream, tool_call
 from backend.core.service import ResearchService
@@ -91,6 +93,32 @@ async def test_collect_stream_joins_text_and_tool_fragments():
     assert seen == ["Checking ", "now."] and resp.content == "Checking now."
     assert [(c.id, c.name, c.arguments) for c in resp.tool_calls] == [("c1", "fetch_evidence", '{"ticker": "NVDA"}')]
     assert resp.usage == {"total_tokens": 9} and resp.first_token_ms is not None
+
+
+@pytest.mark.parametrize(("second", "expected"), [
+    ("get_valuation", [('Let me see how "Apple" stacks up.', 4)]),
+    ("place_order", []),  # nothing is said ahead of an order: the broker's reply comes first
+])
+async def test_collect_stream_hands_over_the_spoken_line_before_the_calls_finish(second, expected):
+    def chunk(index, id=None, name=None, args=None):
+        return NS(model="m", usage=None, choices=[NS(delta=NS(content=None, tool_calls=[
+            NS(index=index, id=id, function=NS(name=name, arguments=args))]))])
+
+    said: list[tuple[str, int]] = []
+    pulled = 0
+
+    async def stream():
+        nonlocal pulled
+        for c in [chunk(0, "c1", "get_valuation", '{"say": "Let me see how \\"Apple'),
+                  chunk(0, args='\\" stacks up.", "tic'), chunk(0, args='ker": "AAPL"}'),
+                  chunk(1, "c2", second, '{"ticker": "NVDA"}'), chunk(1, args="")]:
+            pulled += 1
+            yield c
+
+    resp = await collect_stream(stream(), lambda _: None, 0.0, lambda text: said.append((text, pulled)),
+                                {"place_order"})
+    assert said == expected
+    assert [c.name for c in resp.tool_calls] == ["get_valuation", second]
 
 
 def test_voice_cues_moods():

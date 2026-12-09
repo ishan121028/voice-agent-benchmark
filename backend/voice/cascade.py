@@ -113,7 +113,9 @@ ENHANCED = CascadeConfig(
     prosody=True,
     agent_backchannel=True,
     truncate_history=True,
-    skip_restated_preface=True,
+    # Off: the model writes its own lead-in and is told not to repeat it, and a word-overlap check dropped real
+    # answers ("You don't have any Nvidia shares." after "Checking your Nvidia shares.").
+    skip_restated_preface=False,
     preemptive=True,
     # One lead-in per turn: the model's own preamble or the tool's ack. A canned opener stacked on top of it
     # ("Okay." "Right." "Let's take a calm look.") sounded robotic in live calls.

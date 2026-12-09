@@ -217,6 +217,24 @@ async def test_injected_delay_and_accurate_ack(snapshot):
     assert acks == [("ack", "Pulling up NVIDIA Corporation's SEC filings.")]
 
 
+@pytest.mark.parametrize("line, expected", [
+    ("Let me see how Nvidia stacks up against AMD.", "Let me see how Nvidia stacks up against AMD."),
+    (None, "Comparing NVIDIA Corporation and Advanced Micro Devices, Inc."),
+])
+async def test_one_lead_in_covers_every_company_in_the_turn(snapshot, line, expected):
+    # Several calls used to each announce their own company, so the caller only heard "...Nvidia's..." for a comparison.
+    said = []
+    first = {"say": line} if line else {}
+    llm = ScriptedLLM([calls(tool_call("fetch_evidence", ticker="NVDA", **first), tool_call("fetch_evidence", ticker="AMD")),
+                       say("Nvidia is bigger.")])
+    provider = FixtureProvider(snapshot)
+    svc = ResearchService(llm, provider, today=provider.today, on_event=lambda k, p: said.append((k, p["text"])))
+    await svc.handle_utterance("s", "Compare Nvidia with AMD")
+    assert said == [("ack", expected)]
+    schemas = {t["function"]["name"]: t["function"]["parameters"] for t in llm.tools[0]}
+    assert "say" in schemas["fetch_evidence"]["required"] and "say" not in schemas["calculate"]["properties"]
+
+
 async def test_pivot_cancels_old_job_and_suppresses_its_answer(make_service):
     svc = make_service(fetch_delay_s=1.0)
     old = asyncio.create_task(svc.handle_utterance("s", "How is Nvidia doing?"))

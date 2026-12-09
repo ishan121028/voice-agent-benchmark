@@ -73,7 +73,7 @@ async def test_opener_suppresses_ack_and_leads_with_headline(snapshot):
     assert resp["spoken_text"].startswith("NVIDIA's revenue")
     plain, plain_events = _service(snapshot)
     resp = await plain.handle_utterance("s", "Tell me about Nvidia.")
-    assert "ack" in [t for t, _ in plain_events] and resp["spoken_text"].startswith("Here's NVIDIA")
+    assert "ack" in [t for t, _ in plain_events] and resp["spoken_text"].startswith("NVIDIA's revenue")
 
 
 def test_same_utterance_ignores_case_and_punctuation():

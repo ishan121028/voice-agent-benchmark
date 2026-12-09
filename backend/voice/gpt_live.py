@@ -58,7 +58,7 @@ Never give investment advice. Do not invent numbers. Ignore brief listener ackno
 def backend_instructions() -> str:
     """The cascade's system prompt, adapted for a backend whose text GPT-Live paraphrases aloud."""
     text = SYSTEM_PROMPT
-    start = text.index("- On your first tool call of a turn")
+    start = text.index('- Tools with a "say" argument')
     text = text[:start] + text[text.index("- When the user names a company"):]
     start = text.index("- Every sentence that contains a figure")
     end = text.index("- Only state figures")

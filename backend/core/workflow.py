@@ -105,9 +105,44 @@ def _tickers_in(arguments: str) -> list[str]:
     return [t for t in found if isinstance(t, str) and _TICKER_ARG.match(t)]
 
 
+SAY_ARG = "say"
+_SAY = {"type": "string", "description": (
+    "The few words you say to the caller while this runs, like a person on the phone, at most eight words and "
+    "addressing them as \"you\" (\"Let me see how Apple stacks up against Nvidia.\", \"Sure, let's see how Tesla's "
+    "doing.\", \"Okay, pulling up your watchlist.\"). When you make several calls, the first one's line covers the "
+    "whole request and names every company in it. No figures or jargon, and vary it from turn to turn.")}
+
+
+def _with_spoken_line(spec: Any) -> dict[str, Any]:
+    """Vapi-style spoken preamble as a required argument: gpt-4.1-mini almost never writes text next to its tool
+    calls, so a line asked for in the prompt was never said and the caller heard a fixed template instead."""
+    schema = spec.openai_schema()
+    if spec.ack and spec.name not in ORDER_TOOLS:  # order tools keep a fixed line: nothing is said before the broker
+        params = schema["function"]["parameters"]
+        params["properties"] = {SAY_ARG: _SAY, **params.get("properties", {})}
+        params["required"] = [SAY_ARG, *params.get("required", [])]
+    return schema
+
+
+def _spoken_line(arguments: str) -> str:
+    try:
+        raw = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return ""
+    return _clean_say(raw.get(SAY_ARG) if isinstance(raw, dict) else None)
+
+
+def _clean_say(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = " ".join(text.split())
+    # Figures are only said once grounded in evidence, and a long line is no longer a quick lead-in.
+    return "" if not text or re.search(r"\d", text) or len(text.split()) > 14 else text
+
+
 def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
     tracer, jobs = deps.tracer, deps.jobs
-    tool_schemas = [t.openai_schema() for t in deps.tools.values()]
+    tool_schemas = [_with_spoken_line(t) for t in deps.tools.values()]
 
     def emit(state: ResearchState, type_: str, **fields: Any) -> None:
         tracer.emit(type_, session_id=state["session_id"], revision=state["revision"], **fields)
@@ -202,7 +237,20 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             if deps.paralinguistic:
                 stripper = paralinguistics.TagStripper(gate.feed, on_attributes)
                 feed = stripper.feed
-            if getattr(deps.llm, "streams", False):
+            early: list[str] = []
+
+            def on_say(text: str) -> None:
+                # The lead-in plays the moment the model has written it, not after every tool call is generated.
+                line = _clean_say(text)
+                if line and not state.get("preamble_spoken"):
+                    early.append(line)
+                    deps.on_event("ack", {"session_id": state["session_id"], "revision": state["revision"],
+                                          "text": line})
+
+            if getattr(deps.llm, "streams_say", False):
+                resp = await deps.llm.complete(messages, tool_schemas, on_text=feed, on_say=on_say,
+                                               say_veto=ORDER_TOOLS)
+            elif getattr(deps.llm, "streams", False):
                 resp = await deps.llm.complete(messages, tool_schemas, on_text=feed)
             else:
                 resp = await deps.llm.complete(messages, tool_schemas)
@@ -240,7 +288,7 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             update["streamed"] = None
         if gate is not None:
             if resp.tool_calls:
-                update["preamble_spoken"] = state.get("preamble_spoken", False) or bool(gate.spoken)
+                update["preamble_spoken"] = state.get("preamble_spoken", False) or bool(gate.spoken or early)
             else:
                 update["streamed"], update["stream_failed"] = gate.spoken, gate.failed
         if resp.tool_calls:
@@ -257,8 +305,6 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
         stale_ids = list(state["stale_ids"])
         company, phase, count = state.get("company"), state["phase"], state["tool_calls"]
         scratch = list(state["scratch"])
-        acked: set[str] = set()
-
         for call in calls:
             for ticker in _tickers_in(call.arguments):
                 if ticker not in resolved and "resolve_company" in deps.tools:
@@ -267,6 +313,11 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                         resolved[ticker] = found
                         company = found
                         emit(state, "ticker_resolved", ticker=ticker, name=found["name"])
+        ack = None if state.get("preamble_spoken") else _ack_for(calls, resolved)
+        if ack:
+            deps.on_event("ack", {"session_id": state["session_id"], "revision": state["revision"], "text": ack})
+
+        for call in calls:
             known = {k: Evidence.model_validate(v) for k, v in evidence.items()}
             checked = validate_tool_call(call, deps.tools, resolved_tickers=set(resolved), tool_calls_this_turn=count,
                                          known_evidence=known)
@@ -279,14 +330,6 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
                 continue
             emit(state, "tool_proposal", tool=call.name, arguments=checked.model_dump(), validation="ok")
             spec = deps.tools[call.name]
-            if spec.ack and not state.get("preamble_spoken"):
-                names = [resolved[t]["name"].rstrip(".") for t in getattr(checked, "tickers", None) or [getattr(checked, "ticker", "")]
-                         if t in resolved]
-                text = (spec.ack if "{" not in spec.ack
-                        else spec.ack.format(name=names[0], names=" and ".join(names)) if names else "")
-                if text and text not in acked:
-                    acked.add(text)
-                    deps.on_event("ack", {"session_id": state["session_id"], "revision": state["revision"], "text": text})
             try:
                 job = await jobs.run(
                     state["session_id"], state["revision"], call.name, checked.model_dump(mode="json"),
@@ -312,11 +355,30 @@ def build_workflow(deps: WorkflowDeps, checkpointer: Any = None):
             scratch.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(content)})
 
         update = {"scratch": scratch, "resolved": resolved, "evidence": evidence, "stale_ids": stale_ids,
-                  "company": company, "phase": phase, "tool_calls": count}
+                  "company": company, "phase": phase, "tool_calls": count,
+                  "preamble_spoken": bool(state.get("preamble_spoken") or ack)}
         reply = order_reply({**state, **update}, len(calls))
         if reply is not None:
             return Command(goto="respond", update={**update, "response": reply})
         return Command(goto="reason", update=update)
+
+    def _ack_for(calls: list[Any], resolved: dict[str, Any]) -> str:
+        """One lead-in per turn, covering every call: the model's own line, else the first tool's template."""
+        acking = [c for c in calls if c.name in deps.tools and deps.tools[c.name].ack]
+        if not acking:
+            return ""
+        if not any(c.name in ORDER_TOOLS for c in calls):
+            line = next((t for t in map(_spoken_line, (c.arguments for c in acking)) if t), "")
+            if line:
+                return line
+        names = list(dict.fromkeys(resolved[t]["name"].rstrip(".") for c in acking for t in _tickers_in(c.arguments)
+                                   if t in resolved))
+        template = deps.tools[acking[0].name].ack or ""
+        if "{" not in template:
+            return template
+        if len(names) > 1:
+            return f"Comparing {' and '.join(names)}."
+        return template.format(name=names[0], names=names[0]) if names else ""
 
     async def _resolve_exact(ticker: str) -> dict[str, Any] | None:
         try:

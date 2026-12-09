@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import time
 import uuid
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Collection, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -47,10 +48,11 @@ Trading:
 
 Listening:
 - The user's words come from speech recognition and can be misheard ("Placeid" for "place it", "Shear" for "sure", a stray "MM"). Read short or odd replies in the light of what you just asked. If you still can't tell, ask one short question such as "Sorry, was that a yes?"; never treat a misheard word as a company.
+- Company names get mangled the most ("Balanta" or "Belanta" for Palantir, "On visas" or "Envidia" for Nvidia, "by" for "buy"). When an odd word sounds like a well-known listed company, look up the company you think they meant, not the literal word, and name it in your answer so they can correct you. If it could be several, ask which one.
 - If the user only thanks you or acknowledges, answer in a few words; never repeat an earlier answer unless asked.
 
 Speaking style:
-- On your first tool call of a turn, put one short spoken preamble (at most eight words) in the same message, in plain words about what the user asked, e.g. "Sure, pulling up Nvidia's numbers." Later tool calls in the same turn get no text. Never mention tickers, tools or lookups, never ask for confirmation in a preamble, and vary the wording; never say "one moment", "please hold" or "great question". No figures in the preamble, and don't repeat it in the answer.
+- Tools with a "say" argument: write the few words you say while it runs, in plain words about what the user asked, as you would on the phone ("Sure, let's see how Tesla's doing."). Never mention tickers, tools, filings or lookups, never ask for confirmation there, and vary the wording; never say "one moment", "please hold" or "great question". Don't repeat it in the answer.
 - When the user names a company, call the tools straight away; only ask which company when resolve_company says it is ambiguous or unknown.
 - Lead the answer with the headline in a short first sentence, then add detail. Sound like a person on a phone call: contractions, plain words, no stock phrases. End with at most one short question, and only when it helps; only offer things your tools can do.
 - A system message may describe how the user sounded (pace, loudness, frustration, hesitation, interrupting). Adapt to it without mentioning it: rushed or interrupting means the shortest useful answer; frustrated means acknowledge briefly and get to the point; hesitant means be warm and offer to clarify. Cues never change the facts.
@@ -105,9 +107,11 @@ class ScriptedLLM:
     def __init__(self, steps: list[LLMResponse | Callable[[list[dict[str, Any]]], LLMResponse]]) -> None:
         self.steps = list(steps)
         self.calls: list[list[dict[str, Any]]] = []
+        self.tools: list[list[dict[str, Any]]] = []
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
         self.calls.append(messages)
+        self.tools.append(tools)
         if not self.steps:
             raise RuntimeError("ScriptedLLM ran out of steps")
         step = self.steps.pop(0)
@@ -217,7 +221,6 @@ def _quantity(text: str) -> float | None:
     return _NUMBER_WORDS.get(text)
 
 
-OPENER_HINT = "opening line has already been spoken"
 CUES = re.compile(r"How the user sounded this turn: ([^.]+)\.")
 MEMO = re.compile(r"^(?:please\s+)?(remember|forget)\b[,:]?\s+(.+)$", re.I)
 PREFACE = re.compile(r"^Here's (?P<name>.+?), based on its SEC filings\.\s+(?P<first>\S)")
@@ -248,8 +251,7 @@ class RuleBasedLLM:
         available = {t["function"]["name"] for t in tools}
         prior = next((str(m.get("content") or "") for m in reversed(messages[:turn_start]) if m["role"] == "assistant"), "")
         resp = self._route(user_text, results, available, prior)
-        opener = any(m["role"] == "system" and OPENER_HINT in str(m.get("content", "")) for m in messages)
-        if opener and resp.content and not resp.tool_calls:
+        if resp.content and not resp.tool_calls:
             # as prompted: lead with the headline, folding the company name into it
             resp.content = PREFACE.sub(_headline, resp.content, count=1)
         if resp.content and any(m["role"] == "system" and m.get("content") == paralinguistics.PROMPT for m in messages):
@@ -491,9 +493,11 @@ class OpenAIChatLLM:
         self.client = AsyncOpenAI(timeout=timeout_s, max_retries=1)
 
     streams = True
+    streams_say = True  # accepts `on_say`: a tool call's "say" argument, as soon as it is generated
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                       on_text: TextSink | None = None) -> LLMResponse:
+                       on_text: TextSink | None = None, on_say: TextSink | None = None,
+                       say_veto: Collection[str] = ()) -> LLMResponse:
         started = time.perf_counter()
         if on_text is None:
             resp = await self.client.chat.completions.create(model=self.model, messages=messages, tools=tools)
@@ -512,14 +516,31 @@ class OpenAIChatLLM:
             )
         stream = await self.client.chat.completions.create(
             model=self.model, messages=messages, tools=tools, stream=True, stream_options={"include_usage": True})
-        return await collect_stream(stream, on_text, started)
+        return await collect_stream(stream, on_text, started, on_say, say_veto)
 
 
-async def collect_stream(stream: Any, on_text: TextSink, started: float) -> LLMResponse:
-    """Accumulate a Chat Completions stream: content deltas go to `on_text`; tool-call fragments are joined by index."""
+_SAY_ARG = re.compile(r'"say"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+async def collect_stream(stream: Any, on_text: TextSink, started: float, on_say: TextSink | None = None,
+                         say_veto: Collection[str] = ()) -> LLMResponse:
+    """Accumulate a Chat Completions stream: content deltas go to `on_text`; tool-call fragments are joined by index.
+    The first complete "say" argument goes to `on_say` once the next call is named (or the stream ends), before the
+    rest are generated; never when a call in `say_veto` (an order) is part of the batch."""
     model, content, usage = "", [], {}
     calls: dict[int, dict[str, str]] = {}
     first_ms: float | None = None
+    said = on_say is None
+    line: tuple[int, str] | None = None  # (call index, text) of a complete "say" not yet handed over
+
+    def release(upto: int | None) -> None:
+        nonlocal said
+        if said or line is None or (upto is not None and upto <= line[0]):
+            return
+        said = True
+        if not any(c["name"] in say_veto for c in calls.values()):
+            on_say(line[1])
+
     async for chunk in stream:
         model = chunk.model or model
         if chunk.usage:
@@ -532,12 +553,17 @@ async def collect_stream(stream: Any, on_text: TextSink, started: float) -> LLMR
                 on_text(delta.content)
             for tc in delta.tool_calls or []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
-                if tc.id:
-                    slot["id"] = tc.id
                 if tc.function and tc.function.name:
                     slot["name"] += tc.function.name
+                    release(tc.index)
+                if tc.id:
+                    slot["id"] = tc.id
                 if tc.function and tc.function.arguments:
                     slot["arguments"] += tc.function.arguments
+                    if not said and line is None and (m := _SAY_ARG.search(slot["arguments"])):
+                        with contextlib.suppress(json.JSONDecodeError):
+                            line = (tc.index, json.loads(m.group(1)))
+    release(None)
     return LLMResponse(
         model=model, content="".join(content) or None,
         tool_calls=[ToolCall(**calls[i]) for i in sorted(calls) if calls[i]["name"]],
