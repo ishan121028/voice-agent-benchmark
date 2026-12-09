@@ -398,3 +398,19 @@ def test_e2e_enhanced_speculates_and_speaks_a_prefix_first(e2e):
     feelings = {("anxious_portfolio", "I hear you."), ("frustrated_sell", "I hear you."), ("excited_movers", "Oh, wow.")}
     for scn, said in feelings:  # PRISM affect-first: a stated feeling gets an acknowledging opener, not "Okay."
         assert recs[(scn, "enhanced")]["text_log"][0]["text"] == said
+
+
+def test_cached_phrases_drop_tts_lead_in_silence():
+    from backend.voice.audio import FRAME_BYTES, rms_db
+    from backend.voice.cascade import CascadeAgent
+
+    class PaddedTTS:  # real TTS clips open with a variable stretch of silence
+        async def stream(self, text, style=None):
+            yield bytes(FRAME_BYTES * 15)
+            yield (b"\x00\x40" * (FRAME_BYTES // 2)) * 5
+
+    agent = CascadeAgent.__new__(CascadeAgent)
+    agent.config, agent.tts, agent.prefix_model, agent._cache = ENHANCED, PaddedTTS(), object(), {}
+    asyncio.run(agent.warm_phrases())
+    clip = agent._cache[f"opener:{ENHANCED.instant_openers[0]}"]
+    assert len(clip) == FRAME_BYTES * 5 and rms_db(clip[:FRAME_BYTES]) > -50

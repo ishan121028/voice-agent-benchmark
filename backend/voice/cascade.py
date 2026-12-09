@@ -19,7 +19,7 @@ from backend.core.service import ResearchService, Speculation, same_utterance
 from backend.core.trace import tool_calls
 from backend.core.turns import classify_utterance
 
-from .audio import rms_db
+from .audio import rms_db, trim_silence
 from .clock import Clock
 from .cues import Cues, TurnLevel, VoiceCues, worded_feeling
 from .emotion import Emotion, EmotionModel
@@ -297,7 +297,9 @@ class CascadeAgent:
                        for f, t in cfg.feeling_openers]
         for key, text, style in wanted:
             if key not in self._cache:
-                self._cache[key] = await synthesize_all(self.tts, text, style)
+                pcm = await synthesize_all(self.tts, text, style)
+                # TTS clips carry a variable lead-in silence (~100-400 ms) that would delay first audio.
+                self._cache[key] = trim_silence(pcm) or pcm
 
     async def stop(self) -> None:
         self._drop_ahead("stopped")
