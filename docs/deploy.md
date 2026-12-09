@@ -4,10 +4,27 @@ The app is one Python process (Starlette + uvicorn) with a SQLite file for accou
 It needs an `OPENAI_API_KEY`. Browsers only allow the microphone on `https://` pages (or `localhost`), so put it
 behind HTTPS.
 
-## Free, one command: Hugging Face Spaces
+## Free, one command: share from this Mac
 
-The free CPU Space (2 vCPU, 16 GB RAM, HTTPS, WebSockets) runs the full Cascade stack, including the local Smart
-Turn and emotion2vec models. Hosting is free; calls still use your OpenAI credits (see the limits below).
+`deploy/share.sh` starts the app and a free Cloudflare quick tunnel, then prints a public `https://` address and the
+invite code. No account or card is needed.
+
+```bash
+brew install cloudflared   # once
+deploy/share.sh            # Ctrl+C stops both
+```
+
+- It runs the full Cascade stack (set `VOICE_TURN=smart` and `VOICE_EMOTION=emotion2vec` in `.env`).
+- The address works only while the Mac is awake and the script runs. It changes on every restart.
+- Everyone needs the invite code (`INVITE_CODE`, with `INVITE_FIRST_ACCOUNT=1`).
+- Some networks block UDP, so the script uses `--protocol http2`. Logs are in `/tmp/founder-app-<port>.log` and
+  `/tmp/cloudflared-<port>.log`.
+
+## Always on, one command: Hugging Face Spaces (PRO)
+
+Since late 2026, Docker Spaces need an HF PRO plan ($9/month). Without it, the script stops with a clear message
+and creates nothing. A CPU Space (2 vCPU, 16 GB RAM, HTTPS, WebSockets) runs the full Cascade stack, including the
+local Smart Turn and emotion2vec models. Calls still use your OpenAI credits (see the limits below).
 
 1. Create a **write** token at https://huggingface.co/settings/tokens and add `HF_TOKEN=hf_...` to `.env`
    (next to `OPENAI_API_KEY`).
@@ -23,12 +40,12 @@ address and invite code. Re-run it to redeploy.
 
 - Open the `https://<you>-stock-voice-agent.hf.space` address directly. Embedded on the huggingface.co page, the
   microphone and the sign-in cookie may be blocked.
-- The free Space disk is wiped on every restart. So the app restores `app.db` (accounts, memories, paper accounts)
+- The Space disk is wiped on every restart. So the app restores `app.db` (accounts, memories, paper accounts)
   from the private dataset at start-up, and uploads it every 2 minutes when it has changed (`BACKUP_REPO`,
   `HF_TOKEN`).
 - Everyone needs the invite code, including the first account (`INVITE_FIRST_ACCOUNT=1`). The deploy script
   keeps the code in `.env` as `INVITE_CODE`.
-- A free Space sleeps after 48 hours without visitors. The next visit wakes it in about a minute.
+- A CPU Space sleeps after 48 hours without visitors. The next visit wakes it in about a minute.
 
 ## Docker
 

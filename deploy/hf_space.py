@@ -1,4 +1,4 @@
-"""Deploy the founder app to a free Hugging Face Space in one step.
+"""Deploy the founder app to a Hugging Face Space in one step (Docker Spaces need Hugging Face PRO, $9/month).
 
     uv run --with huggingface_hub python deploy/hf_space.py
 
@@ -106,7 +106,15 @@ def main(argv: list[str] | None = None) -> int:
     user = api.whoami()["name"]
     space, backup = f"{user}/{args.name}", f"{user}/{args.name}-data"
     print(f"Space {space}  (backups in private dataset {backup})")
-    api.create_repo(space, repo_type="space", space_sdk="docker", exist_ok=True)
+    from huggingface_hub.errors import HfHubHTTPError
+
+    try:
+        api.create_repo(space, repo_type="space", space_sdk="docker", exist_ok=True)
+    except HfHubHTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 402:
+            sys.exit("Hugging Face needs a PRO subscription ($9/month) to host Docker Spaces: "
+                     "https://huggingface.co/pro . For a free option see deploy/share.sh.")
+        raise
     api.create_repo(backup, repo_type="dataset", private=True, exist_ok=True)
 
     invite = invite_code()

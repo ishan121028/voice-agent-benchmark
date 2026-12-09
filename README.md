@@ -187,7 +187,7 @@ A small website for using the agent day to day. Sign in, choose **Cascade** (the
 - **Memory:** say "Remember I own AMD" during a call, or add notes on the page. The agent reads them at the start of every call (both modes) and can update them with `remember` and `forget` tools. Companies discussed are saved when a call ends. Memory is context only, never evidence: figures still come from SEC data or prices with citations.
 - **Limits:** `MAX_CALL_MINUTES`, `CASCADE_MINUTES_PER_DAY` and `LIVE_MINUTES_PER_DAY` per person.
 - Data lives in `APP_DB` (SQLite, default `data/app.db`). See [docs/deploy.md](docs/deploy.md) for Docker and HTTPS.
-- **Free hosting in one command:** add `HF_TOKEN` to `.env`, then run `uv run --with huggingface_hub python deploy/hf_space.py`. It deploys to a free Hugging Face Space and backs up accounts and memories to a private dataset ([details](docs/deploy.md#free-one-command-hugging-face-spaces)).
+- **Share it free in one command:** `brew install cloudflared`, then `deploy/share.sh`. It prints a public `https://` address and the invite code while this Mac runs. For an always-on address, `deploy/hf_space.py` deploys to a Hugging Face Space, which needs HF PRO ($9/month) ([details](docs/deploy.md)).
 
 ## Try it in the browser (benchmark demo)
 
