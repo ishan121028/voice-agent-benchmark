@@ -56,7 +56,7 @@ Live calls through the real app, measured from the moment the caller stops speak
 | Noise clips that became made-up questions | 0 of 12 |
 | Tool-call accuracy (stock agent benchmark) | 11/11 expected calls; 0 wrong orders |
 | Scripted benchmark, content correct | 22/22 |
-| Total OpenAI spend for the project | about $13 |
+| OpenAI cost per minute of call, Cascade | about $0.018 (≈ 2.8× cheaper than GPT-Live at $0.050) |
 
 Where the first-audio time goes on a research question:
 - About 1.2 s to decide the turn is over and finish the transcript.
