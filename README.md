@@ -6,6 +6,16 @@ It started as a question: **can a cascade of separate models (speech-to-text →
 
 Live demo: https://stock-voice-agent.onrender.com (free hosting, so the first load can take a minute to wake up).
 
+### A note on latency
+
+A research answer starts 3.6–5.5 s after the caller stops speaking. That is slower than production voice agents, and most of the gap comes from one constraint: **the project had to use OpenAI models only**, on a budget of about $90 in credits.
+
+- **Hearing that the caller has finished (about 1.2 s).** `gpt-live-transcribe` gives an accurate transcript but no built-in end-of-turn signal. The app has to wait for a stretch of silence, check that the words sound finished, and then wait for the final transcript. A speech-to-text model with built-in turn detection, such as Deepgram Flux, reports end of turn in about 260 ms (Deepgram's median at default settings). It can also send an early "probably done" signal so the LLM starts before the caller has fully stopped. That alone would save close to a second.
+- **The first spoken words (about 0.5 s).** `gpt-4o-mini-tts` takes about half a second to return its first audio. Dedicated streaming voices such as Cartesia Sonic start in well under 200 ms.
+- **Choosing tools (1.4–2.3 s).** This part is the LLM itself, and a faster-hosted model would shrink it.
+
+With a turn-aware speech-to-text model and a low-latency voice, the same design should land at roughly 2–3 s for research questions and under 1 s for order confirmations. Nothing in the design is tied to OpenAI. Speech-to-text and text-to-speech each sit behind a small interface. A Cartesia voice is already built in and switched by one setting (`VOICE_TTS=cartesia`), and adding Deepgram would mean writing one more speech-to-text adapter.
+
 ---
 
 ## Final architecture
