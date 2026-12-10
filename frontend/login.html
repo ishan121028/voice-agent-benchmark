@@ -4,21 +4,44 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in · Stock Voice Agent</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css?v=2">
 </head>
 <body>
-<div class="auth card">
-  <h2 id="title">Sign in</h2>
-  <p class="muted">Your personal stock assistant. It remembers you, researches companies and trades by voice.</p>
-  <form id="form">
-    <input id="name" placeholder="Your name" autocomplete="name" hidden>
-    <input id="email" type="email" placeholder="Email" autocomplete="email" required>
-    <input id="password" type="password" placeholder="Password (8+ characters)" autocomplete="current-password" required>
-    <input id="invite" placeholder="Invite code" autocomplete="off" hidden>
-    <div class="error" id="error"></div>
-    <button id="submit" type="submit" style="width:100%">Sign in</button>
-  </form>
-  <p class="muted" style="text-align:center;margin-top:14px"><a href="#" id="switch">New here? Create an account</a></p>
+<div class="auth-wrap">
+  <section class="auth-hero">
+    <div class="brand">
+      <span class="logo"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 17l5-6 4 4 8-9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      Stock Voice Agent
+    </div>
+    <div>
+      <h1>Your markets analyst, one call away.</h1>
+      <p>Ask about any US-listed company, place trades and set alerts, all by talking. Interrupt any time; it remembers you between calls.</p>
+      <ul class="feats">
+        <li>Live figures from SEC filings and market data</li>
+        <li>Orders read back and confirmed before they're placed</li>
+        <li>Watchlists, price alerts and notes that carry over</li>
+      </ul>
+    </div>
+    <p class="muted">Invite only during the beta.</p>
+  </section>
+  <section class="auth-side">
+    <div class="auth">
+      <h2 id="title">Sign in</h2>
+      <p class="muted" id="lede">Welcome back. Pick up where you left off.</p>
+      <form id="form">
+        <input id="name" placeholder="Your name" autocomplete="name" hidden>
+        <input id="email" type="email" placeholder="Email" autocomplete="email" required>
+        <input id="password" type="password" placeholder="Password (8+ characters)" autocomplete="current-password" required>
+        <input id="invite" placeholder="Invite code" autocomplete="off" hidden>
+        <div class="error" id="error"></div>
+        <button id="submit" type="submit">Sign in</button>
+      </form>
+      <p class="switch"><a href="#" id="switch">New here? Create an account</a></p>
+    </div>
+  </section>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -27,6 +50,7 @@ let signup = false, inviteRequired = true;
 function render() {
   $('title').textContent = signup ? 'Create your account' : 'Sign in';
   $('submit').textContent = signup ? 'Create account' : 'Sign in';
+  $('lede').textContent = signup ? (inviteRequired ? 'You will need your invite code.' : 'Create an account to start talking.') : 'Welcome back. Pick up where you left off.';
   $('switch').textContent = signup ? 'Already have an account? Sign in' : 'New here? Create an account';
   $('name').hidden = !signup; $('name').required = signup;
   $('invite').hidden = !(signup && inviteRequired);

@@ -57,6 +57,8 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function callLabel(text) { $('call').querySelector('span').textContent = text; }
+
 function setStatus(text, err) { $('status').textContent = text; $('status').className = err ? 'err' : 'muted'; }
 
 function el(tag, text, cls) { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; }
@@ -65,7 +67,8 @@ function el(tag, text, cls) { const e = document.createElement(tag); if (text) e
 async function loadMe() {
   const me = await api('/api/me');
   $('who').textContent = me.name;
-  for (const m of ['cascade', 'live']) $(`left-${m}`).textContent = ` ${Math.floor(me.minutes_left_today[m])} min left today`;
+  $('avatar').textContent = (me.name || '?').trim().charAt(0).toUpperCase();
+  for (const m of ['cascade', 'live']) $(`left-${m}`).textContent = `${Math.floor(me.minutes_left_today[m])} min left today`;
 }
 
 function renderMemory(mem) {
@@ -84,8 +87,8 @@ function renderMemory(mem) {
 
 async function loadMemory() { renderMemory(await api('/api/memories')); }
 
-const money = (x) => x == null ? '–' : '$' + Number(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const shares = (n) => `${Number(n).toLocaleString()} share${n === 1 ? '' : 's'}`;
+const money = (x) => x == null ? '–' : '$' + Number(x).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const shares = (n) => `${Number(n).toLocaleString('en-US')} share${n === 1 ? '' : 's'}`;
 const ORDER_WORDS = { filled: 'done', open: 'waiting for price', needs_confirmation: 'waiting for your yes',
   cancelled: 'cancelled', not_confirmed: 'not placed', rejected: 'not possible' };
 
@@ -97,7 +100,8 @@ function renderAccount(a) {
     for (const it of items) $(id).appendChild(row(it));
   };
   list('holdings', a.holdings, 'No shares yet, all cash.', (h) => {
-    const li = el('li'); li.appendChild(el('span', `${h.ticker} · ${shares(h.shares)}`));
+    const li = el('li'), left = el('span');
+    left.appendChild(el('span', h.ticker, 'tick')); left.appendChild(el('span', shares(h.shares), 'muted')); li.appendChild(left);
     const g = h.gain_pct == null ? '' : ` (${h.gain_pct >= 0 ? '+' : ''}${h.gain_pct.toFixed(1)}%)`;
     li.appendChild(el('span', money(h.value) + g, h.gain_pct > 0 ? 'up' : h.gain_pct < 0 ? 'down' : 'muted'));
     return li;
@@ -105,8 +109,9 @@ function renderAccount(a) {
   list('orders', a.orders.slice(0, 5), 'No orders yet.', (o) => {
     const li = el('li');
     const at = o.fill_price ? ` at ${money(o.fill_price)}` : o.limit_price ? ` at ${money(o.limit_price)} or better` : '';
-    li.appendChild(el('span', `${o.side === 'buy' ? 'Buy' : 'Sell'} ${shares(o.quantity)} of ${o.ticker}${at}`));
-    li.appendChild(el('span', ORDER_WORDS[o.status] || o.status, 'muted'));
+    const left = el('span'); left.appendChild(el('span', o.ticker, 'tick'));
+    left.appendChild(el('span', `${o.side === 'buy' ? 'Buy' : 'Sell'} ${Number(o.quantity).toLocaleString('en-US')}${at}`)); li.appendChild(left);
+    li.appendChild(el('span', ORDER_WORDS[o.status] || o.status, o.status === 'filled' ? 'st up' : 'st'));
     return li;
   });
   $('watch').innerHTML = '';
@@ -159,6 +164,7 @@ function renderLog(events) {
     lines.push(last);
   }
   $('log').innerHTML = '';
+  if (!lines.length) $('log').appendChild(el('p', 'Listening…', 'empty'));
   for (const l of lines) $('log').appendChild(el('p', l.text));
   $('log').scrollTop = $('log').scrollHeight;
 }
@@ -179,24 +185,27 @@ async function start() {
   playback.connect(ctx.destination);
 
   $('log').innerHTML = '';
+  $('log').appendChild(el('p', 'Connecting…', 'empty'));
   inCall = true;
+  document.body.dataset.state = 'connecting';
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?mode=${mode}`);
   ws.binaryType = 'arraybuffer';
   let ready = false;
   capture.port.onmessage = (e) => {
     $('mic').style.width = Math.min(100, e.data.level * 300) + '%';
+    $('orb').style.setProperty('--lvl', Math.min(1, e.data.level * 3).toFixed(3));
     if (ready && ws.readyState === 1) ws.send(e.data.pcm);
   };
   ws.onopen = () => {
     setStatus('Connecting… one moment before you speak.');
-    $('call').textContent = 'End call'; $('call').className = 'stop'; $('call').disabled = false; $('call').onclick = stop;
+    callLabel('End call'); $('call').className = 'primary stop'; $('call').disabled = false; $('call').onclick = stop;
   };
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') { playback.port.postMessage(e.data, [e.data]); return; }
     const m = JSON.parse(e.data);
-    if (m.type === 'ready') { ready = true; setStatus(`${NAMES[mode]} is listening. Go ahead.`); }
+    if (m.type === 'ready') { ready = true; document.body.dataset.state = 'listening'; setStatus(`${NAMES[mode]} is listening. Go ahead.`); }
     else if (m.type === 'text') { renderLog(m.log); if (!accountTimer) accountTimer = setTimeout(() => { accountTimer = null; loadAccount(); }, 1500); }
-    else if (m.type === 'status') setStatus(`${NAMES[mode]} · ${Math.floor(m.t_ms / 60000)}:${String(Math.floor(m.t_ms / 1000) % 60).padStart(2, '0')} · ${m.busy ? 'thinking…' : 'listening'}`);
+    else if (m.type === 'status') { if (ready) document.body.dataset.state = m.busy ? 'thinking' : 'listening'; setStatus(`${NAMES[mode]} · ${Math.floor(m.t_ms / 60000)}:${String(Math.floor(m.t_ms / 1000) % 60).padStart(2, '0')} · ${m.busy ? 'thinking…' : 'listening'}`); }
     else if (m.type === 'error') setStatus(m.message, true);
     else if (m.type === 'ended') setStatus(m.reason === 'time limit reached' ? 'Call ended: time limit reached.' : 'Call ended.');
   };
@@ -207,8 +216,9 @@ async function start() {
 function cleanup() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   if (ctx) ctx.close();
-  stream = ctx = null; $('mic').style.width = '0';
-  $('call').textContent = 'Start call'; $('call').className = ''; $('call').disabled = false; $('call').onclick = start;
+  stream = ctx = null; $('mic').style.width = '0'; $('orb').style.setProperty('--lvl', 0);
+  delete document.body.dataset.state;
+  callLabel('Start call'); $('call').className = 'primary'; $('call').disabled = false; $('call').onclick = start;
   if (inCall) {
     inCall = false;
     // the server saves what was discussed when the call closes

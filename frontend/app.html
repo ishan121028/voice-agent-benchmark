@@ -4,94 +4,111 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stock Voice Agent</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css?v=2">
 </head>
 <body>
-<header>
-  <b>Stock Voice Agent</b>
-  <span><span id="who" class="muted"></span> <button class="link" id="logout">Sign out</button></span>
+<header class="top">
+  <div class="brand">
+    <span class="logo"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 17l5-6 4 4 8-9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+    Stock Voice Agent
+  </div>
+  <div class="user">
+    <span class="avatar" id="avatar"></span><span id="who"></span>
+    <button class="ghost" id="logout">Sign out</button>
+  </div>
 </header>
-<main>
-  <section>
-    <div class="card">
-      <h2>Talk to your agent</h2>
-      <div class="modes">
-        <label class="mode"><input type="radio" name="mode" value="cascade" checked>
-          <b>Cascade</b><span class="muted">Listens, thinks, then speaks. Warmer voice.</span>
-          <span class="muted" id="left-cascade"></span></label>
-        <label class="mode"><input type="radio" name="mode" value="live">
-          <b>Live</b><span class="muted">One model that listens and talks at once.</span>
-          <span class="muted" id="left-live"></span></label>
+
+<main class="grid">
+  <section class="col">
+    <div class="panel call">
+      <div class="call-head">
+        <div>
+          <h1>Talk to your agent</h1>
+          <p class="muted">Research any US-listed company, trade and set alerts by voice. Figures come live from SEC filings and the market.</p>
+        </div>
       </div>
-      <div class="row">
-        <button id="call">Start call</button>
-        <div class="meter" title="Your microphone"><div id="mic"></div></div>
+      <div class="seg" role="radiogroup" aria-label="Voice engine">
+        <label class="mode"><input type="radio" name="mode" value="cascade" checked>
+          <b>Cascade</b><span>Listens, thinks, then speaks</span><small id="left-cascade"></small></label>
+        <label class="mode"><input type="radio" name="mode" value="live">
+          <b>Live</b><span>One model, listens and talks at once</span><small id="left-live"></small></label>
+      </div>
+      <div class="stage">
+        <div class="orb" id="orb"><div class="ring"></div><div class="ring r2"></div><div class="core"></div></div>
       </div>
       <p id="status" class="muted">Press Start call, allow the microphone, then just talk.</p>
+      <div class="controls">
+        <button id="call" class="primary">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>Start call</span>
+        </button>
+        <div class="meter" title="Your microphone"><div id="mic"></div></div>
+      </div>
     </div>
-    <div class="card">
-      <h2>What the agent said</h2>
-      <div id="log"><p class="muted">Your conversation will show up here.</p></div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Conversation</h2><span class="tag">Agent</span></div>
+      <div id="log"><p class="empty">What the agent says will show up here.</p></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Try saying</h2></div>
+      <div class="tries">
+        <div><h3>Trade</h3>
+          <span class="q">"Buy ten shares of Nvidia."</span>
+          <span class="q">"Sell five shares of Nvidia at 160 dollars."</span>
+          <span class="q">"Actually, no, cancel that."</span>
+          <span class="q">"How is my portfolio doing?"</span></div>
+        <div><h3>Research</h3>
+          <span class="q">"What's Nvidia's share price today?"</span>
+          <span class="q">"Is Apple expensive right now?"</span>
+          <span class="q">"What moved the most today?"</span>
+          <span class="q">"Compare AMD and Intel."</span></div>
+        <div><h3>Remember</h3>
+          <span class="q">"Remember I'm saving for a house."</span>
+          <span class="q">"Add Microsoft to my watchlist."</span>
+          <span class="q">"Tell me if AMD drops below 450 dollars."</span>
+          <span class="q">"Call me Sam. Keep it short."</span></div>
+      </div>
+      <p class="hint">Cut in mid-answer any time, it stops and listens.</p>
     </div>
   </section>
-  <aside>
-    <div class="card">
-      <h2>Things to try</h2>
-      <p class="muted tip-head">Trading</p>
-      <ul class="tips">
-        <li>"Buy ten shares of Nvidia." Then say "Yes."</li>
-        <li>"Sell five shares of Nvidia at 160 dollars."</li>
-        <li>"Actually, no, cancel that."</li>
-        <li>"How is my portfolio doing?"</li>
-      </ul>
-      <p class="muted tip-head">It remembers you</p>
-      <ul class="tips">
-        <li>"Remember I'm saving for a house."</li>
-        <li>Next call: "What do you know about me?"</li>
-        <li>"Add Microsoft to my watchlist."</li>
-        <li>"Tell me if AMD drops below 450 dollars."</li>
-        <li>"Call me Sam." "Keep it short."</li>
-      </ul>
-      <p class="muted tip-head">Research</p>
-      <ul class="tips">
-        <li>"What's Nvidia's share price today?"</li>
-        <li>"Is Apple expensive right now?"</li>
-        <li>"What moved the most today?"</li>
-        <li>"Compare AMD and Intel."</li>
-        <li>Cut in mid-answer: "Actually, do Microsoft."</li>
-      </ul>
-      <p class="muted">Try sounding worried or excited; the agent should notice.</p>
-      <p class="muted">Any US-listed company, with figures pulled live from SEC filings.</p>
+
+  <aside class="col">
+    <div class="panel">
+      <div class="panel-head"><h2>Portfolio</h2><button class="ghost small" id="reset">Reset</button></div>
+      <div class="label">Total value</div>
+      <div class="big" id="total">–</div>
+      <div class="sub"><span class="label">Cash</span> <b id="cash">–</b></div>
+      <ul class="rows" id="holdings"></ul>
+      <h3>Recent orders</h3>
+      <ul class="rows" id="orders"></ul>
+      <h3>Watchlist</h3>
+      <div class="chips" id="watch"></div>
+      <h3>Price alerts</h3>
+      <ul class="rows" id="alerts"></ul>
     </div>
-    <div class="card">
-      <h2>Your portfolio</h2>
-      <div class="totals"><div><span class="muted">Total</span><b id="total">–</b></div>
-        <div><span class="muted">Cash</span><b id="cash">–</b></div></div>
-      <ul class="plain" id="holdings"></ul>
-      <p class="muted" style="margin-bottom:0">Recent orders</p>
-      <ul class="plain" id="orders"></ul>
-      <p class="muted" style="margin-bottom:0">Watching</p>
-      <div id="watch"></div>
-      <p class="muted" style="margin-bottom:0">Price alerts</p>
-      <ul class="plain" id="alerts"></ul>
-      <button class="link" id="reset" style="margin-top:8px">Start over with $100,000</button>
-    </div>
-    <div class="card">
-      <h2>What I remember about you</h2>
-      <ul class="plain" id="notes"></ul>
-      <form id="add" class="row" style="margin-top:10px">
-        <input id="note" placeholder="Add something, e.g. I run a fintech startup" maxlength="200" style="margin:0">
-        <button type="submit">Add</button>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Memory</h2></div>
+      <ul class="rows" id="notes"></ul>
+      <form id="add" class="add">
+        <input id="note" placeholder="Add a note, e.g. I run a fintech startup" maxlength="200">
+        <button type="submit" class="ghost">Add</button>
       </form>
-      <p class="muted" style="margin-bottom:0">Companies we've discussed:</p>
-      <div id="topics"></div>
+      <h3>Companies discussed</h3>
+      <div class="chips" id="topics"></div>
     </div>
-    <div class="card">
-      <h2>Recent calls</h2>
-      <ul class="plain" id="calls"></ul>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Recent calls</h2></div>
+      <ul class="rows" id="calls"></ul>
     </div>
   </aside>
 </main>
-<script src="/static/voice.js"></script>
+<script src="/static/voice.js?v=2"></script>
 </body>
 </html>
