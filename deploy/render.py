@@ -4,7 +4,7 @@
 
 Reads RENDER_API_KEY (Render dashboard > Account settings > API keys) and OPENAI_API_KEY from the environment or
 .env. Creates or updates the free web service `stock-voice-agent` from this public GitHub repo, sets its settings,
-waits for the build and prints the address and invite code. Re-run it to redeploy the latest pushed commit.
+waits for the build and prints the address. Re-run it to redeploy the latest pushed commit.
 
 A free Render service has no disk and sleeps after 15 minutes without visitors, which wipes its files. With
 HF_TOKEN set (a free Hugging Face *write* token), the script also creates a private dataset and the app keeps
@@ -26,7 +26,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from benchmarks.env import load_env  # noqa: E402
-from deploy.hf_space import PASS_THROUGH, invite_code  # noqa: E402
+from deploy.hf_space import PASS_THROUGH  # noqa: E402
 
 API = "https://api.render.com/v1"
 HF = "https://huggingface.co/api"
@@ -93,8 +93,9 @@ def main(argv: list[str] | None = None, api: httpx.Client | None = None, hf: htt
         sys.exit("Set OPENAI_API_KEY in .env")
     api = api or httpx.Client(base_url=API, headers={"Authorization": f"Bearer {key}"}, timeout=30)
 
-    env = {"OPENAI_API_KEY": openai_key, "INVITE_CODE": invite_code(), "INVITE_FIRST_ACCOUNT": "1",
-           "COOKIE_SECURE": "1"}
+    env = {"OPENAI_API_KEY": openai_key, "OPEN_SIGNUP": "1", "COOKIE_SECURE": "1",
+           "SITE_CASCADE_MINUTES_PER_DAY": os.getenv("SITE_CASCADE_MINUTES_PER_DAY", "120"),
+           "SITE_LIVE_MINUTES_PER_DAY": os.getenv("SITE_LIVE_MINUTES_PER_DAY", "30")}
     env |= {k: os.environ[k] for k in PASS_THROUGH if os.getenv(k)}
     hf_token = os.getenv("HF_TOKEN", "").strip()
     if hf_token:
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None, api: httpx.Client | None = None, hf: htt
     if not args.no_wait and not wait_for_deploy(api, service["id"], deploy_id, args.timeout_min * 60):
         print(f"Not live. Logs: {service.get('dashboardUrl', 'https://dashboard.render.com')}")
         return 1
-    print(f"\nDone.\n  Open:        {url}\n  Invite code: {env['INVITE_CODE']}\n"
+    print(f"\nDone.\n  Open:        {url}\n"
           "The free service sleeps after 15 idle minutes; the first visit after that takes about a minute.")
     return 0
 

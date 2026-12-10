@@ -155,6 +155,13 @@ class AppStore:
         return [{"mode": m, "started_at": s, "seconds": sec, "topics": [t for t in topics.split("|") if t]}
                 for m, s, sec, topics in rows]
 
+    def seconds_today_all(self, mode: str) -> float:
+        start = _now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        with self.lock:
+            return float(self.conn.execute(
+                "SELECT COALESCE(SUM(seconds), 0) FROM calls WHERE mode = ? AND started_at >= ?",
+                (mode, start)).fetchone()[0])
+
     def seconds_today(self, user_id: int, mode: str) -> float:
         start = _now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
         with self.lock:

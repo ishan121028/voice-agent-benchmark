@@ -4,7 +4,7 @@ A stock assistant you talk to. Ask it about any US-listed company and it answers
 
 It started as a question: **can a cascade of separate models (speech-to-text → text LLM → text-to-speech) feel as natural as OpenAI's speech-to-speech model, GPT-Live, while staying accurate and auditable?** This README gives the final architecture first, then the seven experiments that got there: what each one measured, what worked, what didn't, and why it led to the next.
 
-Live demo: https://stock-voice-agent.onrender.com (invite only; free hosting, so the first load can take a minute to wake up).
+Live demo: https://stock-voice-agent.onrender.com (free hosting, so the first load can take a minute to wake up).
 
 ---
 

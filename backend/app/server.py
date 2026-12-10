@@ -4,8 +4,8 @@
     uv run python -m backend.app --host 0.0.0.0       # behind an HTTPS proxy (browsers need HTTPS for the mic)
 
 Settings come from the environment (see .env.example): OPENAI_API_KEY, APP_DB, INVITE_CODE, call limits and the
-voice stack. The first account can be created without an invite code (unless INVITE_FIRST_ACCOUNT=1); after that,
-sign-up needs INVITE_CODE. BACKUP_REPO + HF_TOKEN keep the database in a private Hugging Face dataset (see backup.py).
+voice stack. With OPEN_SIGNUP=1 anyone can create an account. Otherwise the first account can be created without an
+invite code (unless INVITE_FIRST_ACCOUNT=1) and later ones need INVITE_CODE. BACKUP_REPO + HF_TOKEN keep the database in a private Hugging Face dataset (see backup.py).
 """
 
 from __future__ import annotations
@@ -64,6 +64,10 @@ class Settings:
     secure_cookies: bool = field(default_factory=lambda: os.getenv("COOKIE_SECURE", "") == "1")
     # On a public URL, also require the invite for the first account so a stranger can't claim it.
     invite_first: bool = field(default_factory=lambda: os.getenv("INVITE_FIRST_ACCOUNT", "") == "1")
+    open_signup: bool = field(default_factory=lambda: os.getenv("OPEN_SIGNUP", "") == "1")
+    # Daily limits across everyone, so open sign-up can't drain the API budget; 0 = no limit.
+    site_minutes_per_day: dict[str, float] = field(default_factory=lambda: {
+        "cascade": _env_float("SITE_CASCADE_MINUTES_PER_DAY", 0), "live": _env_float("SITE_LIVE_MINUTES_PER_DAY", 0)})
 
 
 class LoginLimiter:
@@ -136,6 +140,8 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
 
     # ------------------------------------------------------------ accounts
     def invite_required() -> bool:
+        if settings.open_signup:
+            return False
         return store.user_count() > 0 or (settings.invite_first and bool(settings.invite_code))
 
     async def signup_info(_: Request) -> Response:
@@ -244,6 +250,12 @@ def create_app(factory: AgentFactory, settings: Settings | None = None, store: A
         left_s = settings.minutes_per_day[mode] * 60 - store.seconds_today(user.id, mode)
         if left_s < 10:
             return await fail(f"You've used today's {mode.title()} minutes. They reset at midnight UTC.")
+        site_cap = settings.site_minutes_per_day.get(mode, 0)
+        if site_cap:
+            site_left_s = site_cap * 60 - store.seconds_today_all(mode)
+            if site_left_s < 10:
+                return await fail(f"{mode.title()} is at capacity for today. Please try again tomorrow.")
+            left_s = min(left_s, site_left_s)
         if user.id in active:
             return await fail("You already have a call open in another tab.")
         memory = UserMemory(store.memory, user.id)

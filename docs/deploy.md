@@ -22,7 +22,8 @@ uv run python deploy/render.py
 
 It creates the free service `stock-voice-agent` from this public GitHub repo in Oregon (near OpenAI; change it
 with `--region`). It also sets the settings and the private backup dataset, waits for the build (about 5–10
-minutes) and prints the address and invite code. Push your changes first, then re-run it to redeploy.
+minutes) and prints the address. Sign-up is open to anyone (`OPEN_SIGNUP=1`), with site-wide daily caps of 120
+Cascade and 30 Live minutes to protect the API budget. Push your changes first, then re-run it to redeploy.
 
 ## Free, one command: share from this Mac
 
@@ -103,9 +104,11 @@ All settings are environment variables; see `.env.example` (section "Founder web
 |---|---|---|
 | `INVITE_CODE` | empty | Needed to sign up after the first account. Empty means no one else can sign up. |
 | `INVITE_FIRST_ACCOUNT` | empty | Set to `1` to need `INVITE_CODE` for the first account too (public URLs). |
+| `OPEN_SIGNUP` | empty | Set to `1` to let anyone sign up without an invite code. |
 | `BACKUP_REPO` + `HF_TOKEN` | empty | Private Hugging Face dataset that holds a copy of `app.db` (for hosts without a disk). |
 | `MAX_CALL_MINUTES` | 5 | Longest single call. |
 | `CASCADE_MINUTES_PER_DAY` / `LIVE_MINUTES_PER_DAY` | 60 / 20 | Per person per day (UTC). Live costs about $0.05 a minute. |
+| `SITE_CASCADE_MINUTES_PER_DAY` / `SITE_LIVE_MINUTES_PER_DAY` | 0 / 0 | Across everyone per day (UTC); 0 means no limit. |
 | `COOKIE_SECURE` | empty | Set to `1` behind HTTPS. |
 | `VOICE_TTS` | openai | `openai` or `cartesia`. |
 | `VOICE_MARKET` | live | `live` (Yahoo daily prices) or `fixture` (frozen prices). |

@@ -217,6 +217,33 @@ def test_public_deploy_needs_the_invite_even_for_the_first_account(tmp_path):
     assert _signup(client, invite="let-me-in").status_code == 200
 
 
+def test_open_signup_needs_no_invite(tmp_path):
+    settings = Settings(db_path=str(tmp_path / "app.db"), invite_code="let-me-in", invite_first=True, open_signup=True)
+    client = TestClient(create_app(lambda *a: QuietAgent(), settings), base_url="http://testserver")
+    assert client.get("/api/signup").json()["invite_required"] is False
+    assert _signup(client).status_code == 200
+    assert _signup(TestClient(client.app, base_url="http://testserver"), "kim@example.com").status_code == 200
+
+
+def test_site_wide_daily_cap_blocks_calls_for_everyone(tmp_path):
+    from datetime import datetime, timezone
+
+    from backend.app.store import AppStore
+
+    store = AppStore(connect(str(tmp_path / "app.db")))
+    settings = Settings(db_path=str(tmp_path / "app.db"), open_signup=True,
+                        site_minutes_per_day={"cascade": 1, "live": 0})
+    client = TestClient(create_app(lambda *a: QuietAgent(), settings, store=store), base_url="http://testserver")
+    _signup(client)
+    store.record_call(1, "cascade", datetime.now(timezone.utc), 60, [])
+    kim = TestClient(client.app, base_url="http://testserver")
+    _signup(kim, "kim@example.com")
+    with kim.websocket_connect("/ws?mode=cascade") as ws:
+        assert json.loads(ws.receive_text())["message"] == "Cascade is at capacity for today. Please try again tomorrow."
+    with kim.websocket_connect("/ws?mode=live") as ws:  # 0 means no site-wide limit
+        assert json.loads(ws.receive_text())["type"] == "ready"
+
+
 def test_backup_restores_once_and_uploads_only_changes(tmp_path):
     from backend.app.backup import Backup
 
@@ -446,7 +473,8 @@ def test_render_deploy_creates_a_free_service_then_updates_it(monkeypatch):
     created = next(b for m, path, b in calls if m == "POST" and path == "/v1/services")
     assert created["serviceDetails"]["plan"] == "free" and created["serviceDetails"]["runtime"] == "docker"
     env = {e["key"]: e["value"] for e in created["envVars"]}
-    assert env["BACKUP_REPO"] == "me/stock-voice-agent-data" and env["INVITE_FIRST_ACCOUNT"] == "1"
+    assert env["BACKUP_REPO"] == "me/stock-voice-agent-data" and env["OPEN_SIGNUP"] == "1"
+    assert "INVITE_CODE" not in env and env["SITE_LIVE_MINUTES_PER_DAY"] == "30"
     assert ("GET", "/v1/services/srv/deploys/d1", None) in calls
 
     calls.clear()
